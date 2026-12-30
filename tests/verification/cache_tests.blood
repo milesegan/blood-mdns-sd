@@ -1,0 +1,73 @@
+namespace mdns_sd
+
+// The abstract state is two independent TTL counters. The concrete snapshot retains
+// insertion order and remaining TTL in seconds, including both orders of a pair.
+@derive(Copy)
+priv struct Membership {}
+
+impl verify.Model<u64, u64> for Membership {
+    fn init(m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(m: Self, s: u64, mut out: Vec<u64>) { for a in 0..5 { out.push(a) } }
+    fn step(m: Self, s: u64, a: u64) -> Option<u64> {
+        // Each digit is the remaining lifetime of one record (0, 1 or 2).
+        let first = s % 10
+        let second = s / 10
+        match a {
+            0 => first = 2
+            1 => second = 2
+            2 => first = 0
+            3 => second = 0
+            _ => { if first > 0 { first -= 1 }; if second > 0 { second -= 1 } }
+        }
+        .Some(first + second * 10)
+    }
+}
+
+impl verify.Named<u64> for Membership {
+    fn action_name(m: Self, a: u64) -> str { "cache action $a" }
+}
+priv struct OrderedRecords { data: Vec<Record> = [] }
+
+priv fn address_record(i: u64, ttl: u32) -> Record {
+    Record { name: "box.local.", ttl: ttl, data: .Address(.V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1+i.to_u8()]))) }
+}
+
+impl verify.Snapshot<Vec<Record>> for OrderedRecords {
+    fn save(r: Self) -> Vec<Record> { r.data.clone() }
+    fn restore(mut r: Self, move saved: Vec<Record>) { r.data = move saved }
+}
+
+impl verify.Sut<u64, u64> for OrderedRecords {
+    fn reset(mut r: Self) { r.data.clear() }
+    fn observe(r: Self) -> u64 {
+        let n: u64 = 0
+        for item in r.data {
+            n += item.ttl.to_u64() * (if item.data == address_record(0, 0).data { 1 } else { 10 })
+        }
+        n
+    }
+    fn apply(mut r: Self, a: u64) fails { verify.Refused } {
+        let c = Cache.new()
+        c.ingest(Packet { response: true, answers: r.data.clone() }, 0)
+        let now: u64 = if a == 4 { 1000 } else { 0 }
+        if a == 4 { c.expire(now) }
+        else { c.ingest(Packet { response: true, answers: [address_record(a % 2, if a < 2 { 2 } else { 0 })] }, now) }
+        r.data.clear()
+        let indexed = addresses(c.entries, c.owners, "BOX.local.")
+        if indexed.len() != c.entries.len() { fail verify.Refused {} }
+        for e in c.entries {
+            let record = e.record.clone()
+            let .Address(ip) = record.data else { fail verify.Refused {} }
+            if indexed[r.data.len()] != ip { fail verify.Refused {} }
+            record.ttl = ((e.expires - now) / 1000).to_u32()
+            r.data.push(move record)
+        }
+    }
+}
+
+test "cache expiry and removal refine two independent record lifetimes" {
+    let spec = verify.spec<Membership, u64, u64>(Membership {})
+    let g = spec.explore(.{})
+    assert g.states_len() == 9
+    spec.refine(g, mut OrderedRecords {}, .{}, |x: u64| -> u64 { x })
+}

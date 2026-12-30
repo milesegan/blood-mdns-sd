@@ -1,0 +1,80 @@
+namespace mdns_sd
+
+@derive(Copy)
+priv struct ProbeProgress { conflict: bool, reset_on_repeat: bool = false }
+
+priv fn probe_stage(collide: bool, n: u64, update: bool) -> u64 needs { Runtime, Lab } fails { ConfigError, NameError, Error } {
+    let d = ServiceDaemon.new()?
+    defer ServiceDaemon.shutdown(move d)
+    let s = Registration.new(service_type: "_http._tcp.local.", instance: "Test", hostname: "test.local.", port: 80)?
+    d.register(s)?
+    if collide {
+        let rival = s.clone()
+        rival.set_port(81)
+        conflict(mut d.state, 0, rival.announcement()?, 0, false)?
+        Lab.advance(250)
+    }
+    for _ in 0..n {
+        tick(mut d.state, Lab.now())?
+        Lab.advance(250)
+    }
+    if update {
+        // The model merges equal phases. Verify an update cannot secretly
+        // defer the next tick while preserving the apparent probe count.
+        let deadline = d.state.links[0].services[0].next
+        d.register(s)?
+        if n < 4 && d.state.links[0].services[0].next != deadline { fail Error.Invariant }
+    } else { tick(mut d.state, Lab.now())? }
+    if collide && same(d.state.links[0].services[0].info.fullname, s.fullname) { fail Error.Invariant }
+    let phase = d.state.links[0].services[0].phase
+    if active(d.state.links[0].services[0]) && d.get_metrics().announcements == 0 { fail Error.Invariant }
+    match phase {
+        .Probing(k) => 3 - k.to_u64()
+        .Settling => 3
+        .Ready => fail Error.Invariant
+        _ => 4
+    }
+}
+
+impl verify.Model<u64, bool> for ProbeProgress {
+    fn init(m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(m: Self, s: u64, mut out: Vec<bool>) {
+        if s < 5 { out.push(false); out.push(true) }
+    }
+    fn check(m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        if s > 4 { broken.push(verify.FailureId.invariant("probe", .Custom("unexpected failure"))) }
+    }
+    fn step(m: Self, s: u64, a: bool) -> Option<u64> {
+        if m.reset_on_repeat && a && s < 4 { return .Some(0) }
+        let n = provide { Simulated } { probe_stage(m.conflict, s, a) ?? 5 }
+        .Some(n)
+    }
+}
+
+impl verify.Temporal<u64, bool, bool, bool> for ProbeProgress {
+    fn holds(m: Self, p: bool, s: u64) -> bool { s == 4 }
+    fn law(m: Self, a: bool) -> Option<bool> { .Some(a) }
+    fn law_bit(m: Self, a: bool) -> u8 { if a { 1 } else { 0 } }
+    fn properties(m: Self, mut props: Vec<verify.Property<bool>>, mut fair: Vec<verify.Fairness<bool>>) {
+        props.push(.Eventually { pred: true })
+        fair.push(.Weak { law: false })
+    }
+}
+// With no further conflicts, successful sends and fair poll ticks,
+// an identical registration may repeat arbitrarily without starving a probe.
+test "publication eventually announces after registration or conflict" {
+    for collide in [false, true] {
+        let spec = verify.spec<ProbeProgress, u64, bool>(ProbeProgress { conflict: collide })
+        let graph = spec.explore(.{})
+        assert graph.states_len() == 5
+        spec.liveness(graph, .{})
+    }
+}
+
+test "liveness detects an identical update that restarts probing" {
+    let mutant = ProbeProgress { conflict: false, reset_on_repeat: true }
+    let spec = verify.spec<ProbeProgress, u64, bool>(mutant)
+    let graph = spec.explore(.{})
+    let proof = spec.try_liveness(graph, .{})
+    verify.breaks("restart every probe", proof, kind: .Some(.Liveness)).assert_caught()
+}

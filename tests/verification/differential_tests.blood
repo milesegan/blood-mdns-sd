@@ -1,0 +1,142 @@
+namespace mdns_sd
+
+// Independent wire oracle for an IN A question and a compressed answer.
+// Varied numeric fields exercise byte order, cache flush and the QU flag.
+@derive(Copy, Show)
+priv struct WireCase { id: u16, ttl: u32, ip: u32, qu: bool, flush: bool }
+
+priv fn wire_case(mut t: std.Tape) -> WireCase {
+    WireCase { id: t.draw<u16>(), ttl: t.draw<u32>(), ip: t.draw<u32>(), qu: t.pick(2) == 1, flush: t.pick(2) == 1 }
+}
+
+priv fn wire_packet(x: WireCase) -> Packet {
+    let ip = std.sys.Ipv4Addr.from_octets([(x.ip >> 24).to_u8(), ((x.ip >> 16) & 255).to_u8(),
+        ((x.ip >> 8) & 255).to_u8(), (x.ip & 255).to_u8()])
+    Packet { response: true, id: x.id, questions: [Question { name: "a.local.", kind: A, unicast: x.qu }],
+        answers: [Record { name: "a.local.", data: .Address(.V4(ip)), ttl: x.ttl, flush: x.flush }] }
+}
+
+priv fn wire_oracle(x: WireCase) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(x.id)
+    b.push_bytes([132, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 97, 5, 108, 111, 99, 97, 108, 0, 0, 1])
+    b.push_u16_be(if x.qu { 32769 } else { 1 })
+    b.push_bytes([192, 12, 0, 1])
+    b.push_u16_be(if x.flush { 32769 } else { 1 })
+    b.push_u32_be(x.ttl)
+    b.push_u16_be(4)
+    b.push_u32_be(x.ip)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "codec matches a fixed layout DNS oracle" {
+    verify.compare<WireCase, Vec<u8>>(.{ seed: 120, trials: 512 }, wire_case,
+        |x: WireCase| -> Vec<u8> { wire_packet(x).encode() ?? [] }, wire_oracle)
+}
+
+test "DNS round trips preserve escaped labels and reject truncated records" {
+    verify.property(seed: 121, trials: 512) { mut t =>
+        let x = wire_case(mut t)
+        let p = wire_packet(x)
+        let id = x.id
+        let label = "Café\\.Box\\\\$id"
+        p.additional.push(Record { name: "_http._tcp.local.", data: .Ptr("$label._http._tcp.local."), ttl: x.ttl })
+        let b = p.encode() ?? return false
+        let q = Packet.decode(b) ?? return false
+        q == p && invalid_packet(b[0..t.pick(b.len())])
+    }
+}
+
+// Two independent addresses, short TTLs, and no flush. Compare each observed
+// set with two scalar expiry clocks and validate the indexed view separately.
+priv fn cache_trace(mut t: std.Tape) -> Vec<u64> {
+    let path: Vec<u64> = []
+    for _ in 0..24 { path.push(t.pick(7)) }
+    path
+}
+
+priv fn cache_run(path: Vec<u64>) -> Vec<u64> {
+    let c = Cache.new()
+    let out: Vec<u64> = []
+    let now: u64 = 0
+    let ips: Vec<std.sys.IpAddr> = [.V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])), .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 2]))]
+    for a in path {
+        if a < 4 {
+            let r = Record { name: if a % 2 == 0 { "box.local." } else { "BOX.local." },
+                ttl: if a < 2 { 1 } else { 0 }, data: .Address(ips[a % 2]) }
+            c.ingest(Packet { response: true, answers: [move r] }, now)
+        } else {
+            now += if a == 4 { 1 } else if a == 5 { 999 } else { 1000 }
+            c.expire(now)
+        }
+        let found = addresses(c.entries, c.owners, "Box.Local.")
+        if found.len() != c.entries.len() || found.len() > 2 { return [] }
+        let mask: u64 = 0
+        if found.contains(ips[0]) { mask += 1 }
+        if found.contains(ips[1]) { mask += 2 }
+        out.push(mask)
+    }
+    out
+}
+
+priv fn expiry_oracle(path: Vec<u64>) -> Vec<u64> {
+    let now: u64 = 0
+    let first: u64 = 0
+    let second: u64 = 0
+    let out: Vec<u64> = []
+    for a in path {
+        match a {
+            0 => first = now + 1000
+            1 => second = now + 1000
+            2 => first = 0
+            3 => second = 0
+            4 => now += 1
+            5 => now += 999
+            _ => now += 1000
+        }
+        let mask: u64 = if first > now { 1 } else { 0 }
+        if second > now { mask += 2 }
+        out.push(mask)
+    }
+    out
+}
+
+test "indexed cache matches independent address expiry clocks" {
+    verify.compare<Vec<u64>, Vec<u64>>(.{ seed: 122, trials: 256 }, cache_trace, cache_run, expiry_oracle)
+}
+
+test "duplicate refreshes and goodbyes preserve the address set at every step" {
+    verify.property(seed: 123, trials: 256) { mut t =>
+        let path = cache_trace(mut t)
+        let expanded: Vec<u64> = []
+        for a in path { expanded.push(a); if a < 4 { expanded.push(a) } }
+        let before = cache_run(path)
+        let after = cache_run(expanded)
+        if before.len() != path.len() || after.len() != expanded.len() { return false }
+        let j: u64 = 0
+        for i in 0..path.len() {
+            if after[j] != before[i] { return false }
+            j += 1
+            if path[i] < 4 {
+                if after[j] != before[i] { return false }
+                j += 1
+            }
+        }
+        true
+    }
+}
+
+test "known answers use the ceiling of half the advertised TTL" {
+    verify.compare<(u32, u32), bool>(.{ seed: 124, trials: 1024 },
+        |mut t: std.Tape| -> (u32, u32) {
+            let ttl = t.draw<u32>()
+            (ttl, if t.pick(2) == 0 { ttl / 2 } else { t.draw<u32>() })
+        },
+        |x: (u32, u32)| -> bool {
+            let (ttl, left) = x
+            let r = Record { name: "a.local.", ttl: ttl, data: .Ptr("b.local.") }
+            let q = Packet { answers: [Record { name: "A.LOCAL.", ttl: left, data: .Ptr("B.local.") }] }
+            known(q, r)
+        },
+        |x: (u32, u32)| -> bool { let (ttl, left) = x; left >= ttl / 2 + ttl % 2 })
+}

@@ -1,0 +1,155 @@
+namespace mdns_sd
+
+// Replay short histories into a fresh daemon. The snapshot keeps concrete order
+// and timers without copying sockets. The model tracks just owners and goodbyes.
+@derive(Copy, Eq, Hash)
+priv struct Owners {
+    depth: u64 = 0
+    elapsed: u64 = 0
+    a: bool = false
+    b: bool = false
+    pending_a: bool = false
+    pending_b: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum PublishOp { RegisterA, RegisterB, RemoveA, RemoveB, Advance }
+
+@derive(Copy)
+priv struct Ownership {}
+
+impl verify.Model<Owners, PublishOp> for Ownership {
+    fn init(m: Self, mut out: Vec<Owners>) { out.push(Owners {}) }
+    fn actions(m: Self, s: Owners, mut out: Vec<PublishOp>) {
+        if s.depth < 4 {
+            for a in [PublishOp.RegisterA, PublishOp.RegisterB, PublishOp.RemoveA, PublishOp.RemoveB, PublishOp.Advance] { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: Owners, a: PublishOp) -> Option<Owners> {
+        if s.depth == 4 { return .None }
+        let n = s
+        n.depth += 1
+        match a {
+            .RegisterA => { n.a = true; n.pending_a = false }
+            .RegisterB => { n.b = true; n.pending_b = false }
+            .RemoveA => { n.pending_a = s.a || s.pending_a; n.a = false }
+            .RemoveB => { n.pending_b = s.b || s.pending_b; n.b = false }
+            .Advance => { n.elapsed += 120; n.pending_a = false; n.pending_b = false }
+        }
+        .Some(n)
+    }
+}
+
+impl verify.Named<PublishOp> for Ownership {
+    fn action_name(m: Self, a: PublishOp) -> str { std.text.show(a) }
+}
+
+@derive(Copy, Eq, Show)
+priv struct WireChanges {
+    announce_a: u64 = 0
+    announce_b: u64 = 0
+    goodbye_a: u64 = 0
+    goodbye_b: u64 = 0
+    address_goodbyes: u64 = 0
+}
+
+priv struct Publishers {
+    history: Vec<PublishOp> = []
+    state: Owners = Owners {}
+    output: WireChanges = WireChanges {}
+    inject_stale: bool = false
+}
+
+priv fn replay_owners(mut p: Publishers) needs { Lab, Runtime } fails { Error, ConfigError, NameError, PacketError } {
+    let d = ServiceDaemon.new()?
+    defer ServiceDaemon.shutdown(move d)
+    let a = Registration.new(service_type: "_http._tcp.local.", instance: "A", hostname: "shared.local.", port: 80, probe: false)?
+    let b = Registration.new(service_type: "_http._tcp.local.", instance: "B", hostname: "shared.local.", port: 81, probe: false)?
+    for op in p.history {
+        p.output = WireChanges {}
+        match op {
+            .RegisterA => d.register(a)?
+            .RegisterB => d.register(b)?
+            .RemoveA => { let _ = d.unregister(a.fullname)? }
+            .RemoveB => { let _ = d.unregister(b.fullname)? }
+            .Advance => Lab.advance(120)
+        }
+        tick(mut d.state, Lab.now())?
+        while Lab.take() is .Some(bytes) {
+            for r in Packet.decode(bytes)?.answers {
+                if r.data is .Ptr(name) {
+                    if r.name != a.ty { fail Error.Invariant }
+                    if name == a.fullname {
+                        if r.ttl == 0 { p.output.goodbye_a += 1 }
+                        else { p.output.announce_a += 1 }
+                    } else if name == b.fullname {
+                        if r.ttl == 0 { p.output.goodbye_b += 1 }
+                        else { p.output.announce_b += 1 }
+                    } else { fail Error.Invariant }
+                }
+                if r.kind() == A && r.ttl == 0 { p.output.address_goodbyes += 1 }
+            }
+        }
+    }
+    let state = Owners { depth: p.history.len(), elapsed: Lab.now() }
+    for item in d.state.links[0].services {
+        if !active(item) { fail Error.Invariant }
+        if item.original == a.fullname && !state.a { state.a = true }
+        else if item.original == b.fullname && !state.b { state.b = true }
+        else { fail Error.Invariant }
+    }
+    for w in d.state.links[0].withdrawals {
+        if w.item.original == a.fullname && !state.pending_a { state.pending_a = true }
+        else if w.item.original == b.fullname && !state.pending_b { state.pending_b = true }
+        else { fail Error.Invariant }
+    }
+    p.state = state
+    if p.inject_stale && (state.a || state.b) && (p.output.goodbye_a + p.output.goodbye_b > 0) { p.output.address_goodbyes += 1 }
+}
+
+impl verify.Sut<Owners, PublishOp> for Publishers {
+    fn reset(mut p: Self) { p.history.clear(); p.state = Owners {}; p.output = WireChanges {} }
+    fn observe(p: Self) -> Owners { p.state }
+    fn apply(mut p: Self, op: PublishOp) fails { verify.Refused } {
+        if p.history.len() == 4 { fail verify.Refused {} }
+        p.history.push(op)
+        provide { Simulated } { replay_owners(mut p) ?? fail verify.Refused {} }
+    }
+}
+
+impl verify.Snapshot<(Vec<PublishOp>, Owners)> for Publishers {
+    fn save(p: Self) -> (Vec<PublishOp>, Owners) { (p.history.clone(), p.state) }
+    fn restore(mut p: Self, move snap: (Vec<PublishOp>, Owners)) {
+        let (history, state) = move snap
+        p.history = move history
+        p.state = state
+        p.output = WireChanges {}
+    }
+}
+
+priv fn expected_packets(s: Owners, op: PublishOp, p: Publishers) -> bool {
+    let expected = WireChanges {}
+    match op {
+        .RegisterA => expected.announce_a = 1
+        .RegisterB => expected.announce_b = 1
+        .RemoveA => if s.a { expected.goodbye_a = 1 }
+        .RemoveB => if s.b { expected.goodbye_b = 1 }
+        .Advance => {
+            if s.pending_a { expected.goodbye_a = 1 }
+            if s.pending_b { expected.goodbye_b = 1 }
+        }
+    }
+    if !p.state.a && !p.state.b { expected.address_goodbyes = expected.goodbye_a + expected.goodbye_b }
+    p.output == expected
+}
+
+test "shared address ownership and delayed withdrawals refine publication histories" {
+    let spec = verify.spec<Ownership, Owners, PublishOp>(Ownership {})
+    let graph = spec.explore(.{})
+    let sut = Publishers {}
+    spec.refine(graph, mut sut, .{}, |s: Owners| -> Owners { s })
+    spec.refine_out(graph, mut sut, .{}, |s: Owners| -> Owners { s }, expected_packets)
+    let mutant = Publishers { inject_stale: true }
+    let bad = spec.try_refine_out(graph, mut mutant, .{}, |s: Owners| -> Owners { s }, expected_packets)
+    verify.breaks("withdraw shared address", bad, kind: .Some(.ConformOutput)).assert_caught()
+}

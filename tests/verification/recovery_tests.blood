@@ -1,0 +1,67 @@
+namespace mdns_sd
+
+priv layer Interfaces.Both: Interfaces needs { Interfaces } {
+    fn list() -> Vec<Interface> {
+        [Interface { index: 7, name: "test", masks: [[255, 255, 255, 0], Vec.filled<u8>(16, 255)],
+            addresses: [.V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])), .V6(std.sys.Ipv6Addr.from_octets([254, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))] }]
+    }
+}
+priv layer Transport.Recover: Transport needs { Lab, Transport } {
+    fn open(iface: Interface, v6: bool, port: u16, echo: bool) -> i32 fails { NetworkError } {
+        if v6 && Lab.now() == 0 { fail NetworkError { operation: .Open, code: 5 } }
+        Transport.open(iface, v6, port, echo)?
+    }
+    ..
+}
+
+@derive(Copy, Eq, Show)
+priv enum RecoveryStep { Conflict, Rescan, Register, Tick }
+
+priv fn recover_family(path: [RecoveryStep]) -> bool needs { Runtime, Lab } fails { Error, ConfigError, NameError } {
+    let d = ServiceDaemon.new(Options { ip_check_interval: .Disabled })?
+    defer ServiceDaemon.shutdown(move d)
+    let s = Registration.new(service_type: "_http._tcp.local.", instance: "Box", hostname: "box.local.", port: 80, probe: false)?
+    d.register(s)?
+    d.browse(s.ty)?
+    tick(mut d.state, 0)?
+    let expected_name = s.fullname.clone()
+    let conflicts: u64 = 0
+    for a in path {
+        if a == .Conflict {
+            conflicts += 1
+            let remote = s.clone()
+            remote.set_port(81)
+            conflict(mut d.state, 0, remote.announcement()?, Lab.now(), false)?
+        }
+        if a == .Rescan { Lab.advance(1); rescan(mut d.state, false)? }
+        if a == .Register { d.register(s)? }
+        if a == .Tick { tick(mut d.state, Lab.now())? }
+        let l = d.state.links[0]
+        if l.v4.is_none() || l.v6.is_some() != (Lab.now() > 0) || l.cache.watches.len() != 1 { return false }
+        if l.services.len() != 1 || l.services[0].info.addresses.len() != (if Lab.now() > 0 { 2 } else { 1 }) { return false }
+        // The first response is defended. The second renames the instance.
+        // Further conflicts target the old name and cannot rename it again.
+        if conflicts == 2 { expected_name = "Box (2)._http._tcp.local." }
+        if l.services[0].info.fullname != expected_name { return false }
+    }
+    true
+}
+
+// Force a defense and rename, with IPv6 recovery before, between or after
+// the two conflicts. A later rescan must preserve the name and the browse.
+test "conflict and interface simulation preserves the rename through IPv6 recovery" {
+    let proof = verify.simulate("recovery", .{ seed: 318, trials: 256 }, |mut t: std.Tape, mut _rt: verify.ReachTracker| -> verify.Check {
+        let path: Vec<RecoveryStep> = []
+        let recovery = t.pick(3)
+        for i in 0..3 {
+            if i == recovery { path.push(.Rescan) }
+            if i < 2 { path.push(.Conflict) }
+        }
+        let choices = [RecoveryStep.Conflict, RecoveryStep.Rescan, RecoveryStep.Register, RecoveryStep.Tick]
+        for _ in 0..12 { path.push(choices[t.pick(choices.len())]) }
+        let ok = provide { Simulated, Interfaces.Both, Transport.Recover } { recover_family(path) ?? false }
+        if ok { return .Pass }
+        verify.Check.fail("recovery", .Custom("lost publication"), std.text.show(path))
+    })
+    proof.assert_ok()
+}

@@ -1,0 +1,108 @@
+namespace mdns_sd
+
+@derive(Copy, Eq, Show)
+priv enum OperationStep {
+    Register, Withdraw, Browse, Stop, Disconnect, Connect, FailSend, Recover, Poll, Advance, Conflict
+}
+
+priv fn operations() -> Vec<OperationStep> {
+    [.Register, .Withdraw, .Browse, .Stop, .Disconnect, .Connect, .FailSend, .Recover, .Poll, .Advance, .Conflict]
+}
+
+// Replay through public calls and the simulated UDP receive path. Keep the
+// reference inventory separate from the daemon and check it after each step.
+priv fn daemon_trace(path: [OperationStep]) -> bool needs { Runtime, Lab } fails { Error, NameError, ConfigError } {
+    let d = ServiceDaemon.new(Options { ip_check_interval: .Disabled })?
+    errdefer ServiceDaemon.shutdown(move d)
+    let s = Registration.new(service_type: "_http._tcp.local.", instance: "Trace", hostname: "box.local.", port: 80)?
+    let online = true
+    let failing = false
+    let registered = false
+    let browsing = false
+    let valid = true
+    let balance: i32 = 0
+    for op in path {
+        match op {
+            .Register => { d.register(s)?; registered = true }
+            .Withdraw => {
+                if d.unregister(s.fullname)? != registered { valid = false }
+                registered = false
+            }
+            .Browse => { d.browse(s.ty)?; browsing = true }
+            .Stop => { d.stop_browse(s.ty); browsing = false }
+            .Disconnect | .Connect => {
+                online = op == .Connect
+                Lab.configure(online, false, failing)
+                rescan(mut d.state, false)?
+            }
+            .FailSend | .Recover => { failing = op == .FailSend; Lab.configure(online, false, failing) }
+            .Advance => Lab.advance(1000)
+            .Conflict => {
+                if online && registered {
+                    let remote = d.state.links[0].services[0].info.clone()
+                    remote.set_port(9000)
+                    conflict(mut d.state, 0, remote.announcement()?, Lab.now(), false)?
+                }
+            }
+            .Poll => ()
+        }
+        for event in d.poll(0)? {
+            if event is .SearchStarted(_) { balance += 1 }
+            if event is .SearchStopped(_) { balance -= 1 }
+            if balance < 0 || balance > 1 { valid = false }
+        }
+        let (opens, closes) = Lab.counts()
+        if opens != closes + d.state.links.len() || online == d.status().is_empty() { valid = false }
+        if balance != (if browsing { 1 } else { 0 }) { valid = false }
+        if d.state.registrations.len() != (if registered { 1 } else { 0 }) { valid = false }
+        for link in d.state.links {
+            if link.services.len() != d.state.registrations.len() || link.cache.watches.len() != d.state.searches.len() { valid = false }
+            if registered && !link.withdrawals.is_empty() { valid = false }
+        }
+        if !valid { break }
+    }
+    ServiceDaemon.shutdown(move d)
+    let (opens, closes) = Lab.counts()
+    valid && opens == closes
+}
+
+@derive(Copy)
+priv struct DaemonWalk {}
+
+impl verify.Named<OperationStep> for DaemonWalk {
+    fn action_name(m: Self, a: OperationStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<Vec<OperationStep>, OperationStep> for DaemonWalk {
+    fn init(m: Self, mut out: Vec<Vec<OperationStep>>) { out.push([]) }
+    fn actions(m: Self, s: Vec<OperationStep>, mut out: Vec<OperationStep>) { out = operations() }
+    fn step(m: Self, s: Vec<OperationStep>, a: OperationStep) -> Option<Vec<OperationStep>> {
+        let path = s.clone()
+        path.push(a)
+        .Some(move path)
+    }
+    fn check(m: Self, s: Vec<OperationStep>, mut broken: Vec<verify.FailureId>) {
+        let ok = provide { Simulated } { daemon_trace(s) ?? false }
+        if !ok { broken.push(verify.FailureId.invariant("daemon", .Custom("lifecycle"))) }
+    }
+}
+
+test "whole daemon campaign and failure sweep" {
+    let sp = verify.spec<DaemonWalk, Vec<OperationStep>, OperationStep>(DaemonWalk {})
+    sp.campaign(seed: 315, trials: 64, max_steps: 12)
+    let sweep = verify.spec<DaemonWalk, Vec<OperationStep>, OperationStep>(DaemonWalk {})
+    let h = sweep.sweep(.{ seed: 316, trials: 64, max_steps: 12 }, .HarvestAll)
+    assert h.internal_error().is_none() && h.trials == 64 && h.reports.is_empty() && h.secondary.is_empty()
+}
+
+test "daemon simulation with link changes and conflicts" {
+    let proof = verify.simulate("daemon", .{ seed: 317, trials: 256 }, |mut t: std.Tape, mut _rt: verify.ReachTracker| -> verify.Check {
+        let path: Vec<OperationStep> = [.Register, .Browse, .Conflict, .Disconnect, .Connect]
+        let choices = operations()
+        for _ in 0..24 { path.push(choices[t.pick(choices.len())]) }
+        let ok = provide { Simulated } { daemon_trace(path) ?? false }
+        if ok { return .Pass }
+        verify.Check.fail("daemon", .Custom("inventory"), std.text.show(path))
+    })
+    proof.assert_ok()
+}

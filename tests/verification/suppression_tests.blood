@@ -1,0 +1,91 @@
+namespace mdns_sd
+
+@derive(Copy)
+priv struct Suppression {}
+
+@derive(Copy, Eq, Show)
+priv enum QueryStep { Multicast, Direct, SendFailure, Known, Advance }
+
+// State counts remaining 250 ms intervals. Retain an expired record and an
+// empty history as distinct realizations of the same eligible state.
+impl verify.Model<u64, QueryStep> for Suppression {
+    fn init(m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(m: Self, s: u64, mut out: Vec<QueryStep>) {
+        out = [.Multicast, .Direct, .SendFailure, .Known, .Advance]
+    }
+    fn step(m: Self, s: u64, a: QueryStep) -> Option<u64> {
+        if a == .Multicast && s == 0 { return .Some(4) }
+        if a == .Advance && s > 0 { return .Some(s - 1) }
+        .Some(s)
+    }
+}
+
+impl verify.Named<QueryStep> for Suppression {
+    fn action_name(m: Self, a: QueryStep) -> str { std.text.show(a) }
+}
+
+@derive(Copy, Eq)
+priv struct ReplyHistory { age: Option<u64> = .None }
+
+@derive(Copy)
+priv struct Replies {
+    state: ReplyHistory = ReplyHistory {}
+    destination: Option<std.sys.SocketAddr> = .None
+    errors: u64 = 0
+}
+
+impl verify.Snapshot<ReplyHistory> for Replies {
+    fn save(sut: Self) -> ReplyHistory { sut.state }
+    fn restore(mut sut: Self, move snap: ReplyHistory) { sut = Replies { state: snap } }
+}
+
+priv fn query_once(mut sut: Replies, a: QueryStep) needs { Runtime, Lab } fails { Error, NameError, ConfigError } {
+    let d = ServiceDaemon.new()?
+    defer ServiceDaemon.shutdown(move d)
+    let s = Registration.new(service_type: "_http._tcp.local.", instance: "Box", hostname: "box.local.", port: 80, probe: false)?
+    d.register(s)?
+    tick(mut d.state, 0)?
+    let _ = Lab.take()
+    let q = Packet { questions: [Question { name: s.hostname.clone(), kind: A }] }
+    let r = d.state.links[0].services[0].info.announcement()?.answers[3].clone()
+    if sut.state.age is .Some(age) {
+        remember(mut d.state.links[0].recent, [r.clone()], false, 0)
+        Lab.advance(age * 250)
+    }
+    if a == .Known { r.ttl = 60; q.answers.push(r.clone()) }
+    Lab.configure(true, false, a == .SendFailure)
+    let dest = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 9]), 5353)
+    respond(mut d.state, 0, q, dest, if a == .Direct { .Direct } else { .Group })?
+    sut.errors = d.get_metrics().send_errors
+    if Lab.take().is_some() {
+        sut.destination = Lab.last_destination()
+        if Lab.take().is_some() { fail Error.Invariant }
+    }
+    sut.state.age = .None
+    for item in d.state.links[0].recent { sut.state.age = .Some((Lab.now() - item.sent) / 250) }
+}
+
+impl verify.Sut<ReplyHistory, QueryStep> for Replies {
+    fn reset(mut sut: Self) { sut = Replies {} }
+    fn observe(sut: Self) -> ReplyHistory { sut.state }
+    fn apply(mut sut: Self, a: QueryStep) fails { verify.Refused } {
+        sut.destination = .None
+        sut.errors = 0
+        if a == .Advance {
+            if sut.state.age is .Some(age) { if age < 4 { sut.state.age = .Some(age + 1) } }
+        } else { provide { Simulated } { query_once(mut sut, a) ?? fail verify.Refused {} } }
+    }
+}
+
+test "rate limiting preserves unicast destinations and never suppresses failed sends" {
+    let sp = verify.spec<Suppression, u64, QueryStep>(Suppression {})
+    let g = sp.explore(.{})
+    let sut = Replies {}
+    sp.refine_out(g, mut sut, .{}, |h: ReplyHistory| -> u64 { if h.age is .Some(n) { 4 - n } else { 0 } },
+        |s: u64, a: QueryStep, t: Replies| -> bool {
+            if t.errors != (if a == .SendFailure && s == 0 { 1 } else { 0 }) { return false }
+            if a == .Direct { return t.destination == .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 9]), 5353)) }
+            if a == .Multicast && s == 0 { return t.destination == .Some(group(false, 5353, 7)) }
+            t.destination.is_none()
+        })
+}

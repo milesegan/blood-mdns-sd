@@ -10,6 +10,7 @@ priv struct Simulation {
     opens: u64 = 0
     closes: u64 = 0
     sent: Vec<Vec<u8>> = []
+    last_destination: Option<std.sys.SocketAddr> = .None
 }
 
 priv shareable service Lab {
@@ -20,8 +21,9 @@ priv shareable service Lab {
     fn open() -> i32 fails { NetworkError };
     fn close();
     fn counts() -> (u64, u64);
-    fn send(bytes: [u8]) fails { NetworkError };
+    fn send(bytes: [u8], endpoint: std.sys.SocketAddr) fails { NetworkError };
     fn take() -> Option<Vec<u8>>;
+    fn last_destination() -> Option<std.sys.SocketAddr>;
 }
 
 priv layer Lab.Memory: Lab {
@@ -43,14 +45,16 @@ priv layer Lab.Memory: Lab {
     }
     fn close() { state.with { mut s => s.closes += 1 } }
     fn counts() -> (u64, u64) { state.with { mut s => (s.opens, s.closes) } }
-    fn send(bytes: [u8]) fails { NetworkError } {
+    fn send(bytes: [u8], endpoint: std.sys.SocketAddr) fails { NetworkError } {
         let ok = state.with { mut s =>
             if s.fail_send { return false }
+            s.last_destination = .Some(endpoint)
             s.sent.push(bytes.to_vec())
             true
         }
         if !ok { fail NetworkError { operation: .Send, code: 50 } }
     }
+    fn last_destination() -> Option<std.sys.SocketAddr> { state.with { mut s => s.last_destination } }
     fn take() -> Option<Vec<u8>> {
         state.with { mut s =>
             let bytes = s.sent.remove(0) ?? return .None
@@ -72,7 +76,7 @@ priv layer Transport.Simulated: Transport needs { Lab } {
     fn open(iface: Interface, v6: bool, port: u16, echo: bool) -> i32 fails { NetworkError } { Lab.open()? }
     fn close(fd: i32) { Lab.close() }
     fn set_loop(fd: i32, v6: bool, enabled: bool) {}
-    fn send(fd: i32, bytes: [u8], endpoint: std.sys.SocketAddr) fails { NetworkError } { Lab.send(bytes)? }
+    fn send(fd: i32, bytes: [u8], endpoint: std.sys.SocketAddr) fails { NetworkError } { Lab.send(bytes, endpoint)? }
     fn receive(links: [SocketPair], start: u64, timeout: i32) -> Option<Incoming> {
         if !links.is_empty() {
             if Lab.take() is .Some(bytes) {

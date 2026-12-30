@@ -1,0 +1,131 @@
+namespace mdns_sd
+
+// Logical searches survive link loss. Each available link owns one watch
+// per active search. A cache snapshot neither replaces nor stops a live watch.
+@derive(Copy, Eq, Show)
+priv enum SearchOp { Browse, Stop, Snapshot, Resolve, Timeout, Disconnect, Reconnect }
+
+@derive(Copy, Eq, Hash)
+priv struct Searches {
+    depth: u64 = 0
+    online: bool = true
+    browsing: bool = false
+    resolving: bool = false
+    now: u64 = 0
+    opens: u64 = 1
+}
+
+@derive(Copy)
+priv struct SearchModel {}
+
+impl verify.Named<SearchOp> for SearchModel {
+    fn action_name(m: Self, a: SearchOp) -> str { std.text.show(a) }
+}
+
+impl verify.Model<Searches, SearchOp> for SearchModel {
+    fn init(m: Self, mut out: Vec<Searches>) { out.push(Searches {}) }
+    fn actions(m: Self, s: Searches, mut out: Vec<SearchOp>) {
+        if s.depth < 3 {
+            for a in [SearchOp.Browse, SearchOp.Stop, SearchOp.Snapshot, SearchOp.Resolve, SearchOp.Timeout,
+                      SearchOp.Disconnect, SearchOp.Reconnect] { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: Searches, a: SearchOp) -> Option<Searches> {
+        if s.depth >= 3 { return .None }
+        let n = s
+        n.depth += 1
+        match a {
+            .Browse => n.browsing = true
+            .Stop => n.browsing = false
+            .Snapshot => ()
+            .Resolve => n.resolving = true
+            .Timeout => { n.resolving = false; n.now += 1 }
+            .Disconnect => n.online = false
+            .Reconnect => { if !s.online { n.opens += 1 }; n.online = true }
+        }
+        .Some(n)
+    }
+}
+priv struct SearchRun {
+    history: Vec<SearchOp> = []
+    state: Searches = Searches {}
+    events: Vec<Event> = []
+}
+
+priv fn replay_search(mut r: SearchRun) needs { Runtime, Lab } fails { Error, NameError } {
+    let d = ServiceDaemon.new(Options { ip_check_interval: .Disabled })?
+    defer ServiceDaemon.shutdown(move d)
+    for op in r.history {
+        match op {
+            .Browse => d.browse("_http._tcp.local.")?
+            .Stop => d.stop_browse("_http._tcp.local.")
+            .Snapshot => d.browse_cache("_http._tcp.local.")?
+            .Resolve => d.resolve_hostname("box.local.", .After(1))?
+            .Timeout => Lab.advance(1)
+            .Disconnect | .Reconnect => {
+                Lab.configure(op == .Reconnect, false, false)
+                rescan(mut d.state, false)?
+            }
+        }
+        tick(mut d.state, Lab.now())?
+        r.events = std.mem.replace(mut d.state.events, [])
+    }
+    let (opened, closed) = Lab.counts()
+    if opened != closed + d.state.links.len() { fail Error.Invariant }
+    let s = Searches { depth: r.history.len(), online: !d.state.links.is_empty(), now: Lab.now(), opens: opened }
+    for search in d.state.searches {
+        if search.mode == .Hostname && search.name == "box.local." && !s.resolving { s.resolving = true }
+        else if search.mode == .Browse && search.name == "_http._tcp.local." && !s.browsing { s.browsing = true }
+        else { fail Error.Invariant }
+    }
+    for link in d.state.links {
+        if link.cache.watches.len() != d.state.searches.len() { fail Error.Invariant }
+        for search in d.state.searches {
+            let matched = for w in link.cache.watches {
+                if w.name == search.name && w.host == (search.mode == .Hostname) { break true }
+            } else { false }
+            if !matched { fail Error.Invariant }
+        }
+    }
+    r.state = s
+}
+
+impl verify.Sut<Searches, SearchOp> for SearchRun {
+    fn reset(mut r: Self) { r = SearchRun {} }
+    fn observe(r: Self) -> Searches { r.state }
+    fn apply(mut r: Self, op: SearchOp) fails { verify.Refused } {
+        if r.history.len() == 3 { fail verify.Refused {} }
+        r.history.push(op)
+        provide { Simulated } { replay_search(mut r) ?? fail verify.Refused {} }
+    }
+}
+
+impl verify.Snapshot<(Vec<SearchOp>, Searches)> for SearchRun {
+    fn save(r: Self) -> (Vec<SearchOp>, Searches) { (r.history.clone(), r.state) }
+    fn restore(mut r: Self, move saved: (Vec<SearchOp>, Searches)) {
+        let (path, state) = move saved
+        r = SearchRun { history: move path, state: state }
+    }
+}
+
+priv fn expected_search(s: Searches, op: SearchOp, r: SearchRun) -> bool {
+    let ty = "_http._tcp.local."
+    let host = "box.local."
+    let expected: Vec<Event> = []
+    if s.browsing && (op == .Browse || op == .Stop) { expected.push(.SearchStopped(ty.clone())) }
+    if op == .Browse || op == .Snapshot { expected.push(.SearchStarted(ty.clone())) }
+    if op == .Snapshot { expected.push(.SearchStopped(ty.clone())) }
+    if s.resolving && op == .Timeout { expected.push(.SearchTimeout(host.clone())) }
+    if s.resolving && (op == .Timeout || op == .Resolve) { expected.push(.SearchStopped(host.clone())) }
+    if op == .Resolve { expected.push(.SearchStarted(host.clone())) }
+    r.events == expected
+}
+
+test "search events and interface ownership survive reconnects and snapshots" {
+    let spec = verify.spec<SearchModel, Searches, SearchOp>(SearchModel {})
+    let graph = spec.explore(.{})
+    let run = SearchRun {}
+    spec.conform(graph, mut run, .{})
+    spec.refine(graph, mut run, .{}, |s: Searches| -> Searches { s })
+    spec.refine_out(graph, mut run, .{}, |s: Searches| -> Searches { s }, expected_search)
+}
