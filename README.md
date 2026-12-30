@@ -10,11 +10,12 @@ In your application's `package.blood`, add the following entry to `deps`. Replac
 Dep {
     name: "mdns_sd"
     source: .Git { url: "https://github.com/OWNER/blood-mdns-sd.git", branch: "main" }
+    caps: [.Scheduler]
     allow_ffi: true
 }
 ```
 
-Run `blood pkg lock` from your application workspace and commit `package.lock` to pin the resolved commit. For local development, include both packages in the same Blood workspace and omit the `source` field.
+The background worker needs `.Scheduler`. Applications that only poll the daemon can omit `caps`. Run `blood pkg lock` from your application workspace and commit `package.lock` to pin the resolved commit. For local development, include both packages in the same Blood workspace and use `Dep { name: "mdns_sd", allow_ffi: true }`.
 
 Provide `mdns_sd.Live` at the application root. The host must allow multicast and shared UDP binding. The default mDNS port is 5353.
 
