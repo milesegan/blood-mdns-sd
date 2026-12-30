@@ -17,18 +17,30 @@ pub struct Cache {
 
 pub fn Cache.new() -> Cache { Cache {} }
 
-priv fn remove_expired(mut c: Cache, now_ms: u64) -> bool {
+priv fn renews(records: [Record], old: Record) -> bool {
+    for r in records {
+        if r.ttl > 0 && r.kind() == old.kind() && equivalent(old, r) { return true }
+    }
+    false
+}
+
+priv fn remove_expired(mut c: Cache, now_ms: u64, incoming: Packet) -> bool {
     let initial = c.entries.len()
     let i = initial
     while i > 0 {
         i -= 1
-        if c.entries[i].expires <= now_ms { let _ = c.entries.remove(i) ?? return false }
+        if c.entries[i].expires > now_ms { continue }
+        // Let store_record refresh matching entries in place so a renewal
+        // retains the original DNS spelling and address order.
+        if incoming.response && (renews(incoming.answers, c.entries[i].record) ||
+            renews(incoming.additional, c.entries[i].record)) { continue }
+        let _ = c.entries.remove(i) ?? return false
     }
     initial != c.entries.len()
 }
 
 pub fn Cache.expire(mut c: Cache, now_ms: u64) {
-    if remove_expired(mut c, now_ms) { notify(mut c) }
+    if remove_expired(mut c, now_ms, Packet {}) { notify(mut c) }
 }
 
 priv fn entry(r: Record, now: u64) -> Entry {
@@ -80,7 +92,7 @@ priv fn store_record(mut entries: Vec<Entry>, r: Record, now: u64, mut changed: 
 pub fn Cache.ingest(mut c: Cache, p: Packet, now_ms: u64) {
     // Reclaim slots first, then refresh the index and watches once so a
     // renewal at expiry never emits a transient removal.
-    let changed = remove_expired(mut c, now_ms)
+    let changed = remove_expired(mut c, now_ms, p)
     if p.response {
         for r in p.answers { store_record(mut c.entries, r, now_ms, mut changed) }
         for r in p.additional { store_record(mut c.entries, r, now_ms, mut changed) }

@@ -260,3 +260,33 @@ test "renewing addresses at expiry emits no removal or rediscovery" {
     c.expire(240000)
     assert c.drain() == [ServiceEvent.AddressesRemoved(s.hostname.clone(), s.addresses.clone())]
 }
+
+test "case-only PTR renewal at expiry completes discovery without removing the service" {
+    let c = Cache.new()
+    let s = fixture_registration("_http._tcp.local.", "Box", "pc.local.", "192.0.2.5", 80)?
+    let p = s.announcement()?
+    c.watch(s.ty)?
+    c.ingest(Packet { response: true, answers: [p.answers[0].clone()] }, 0)
+    assert c.drain().len() == 2
+    p.answers[0].data = .Ptr("BOX._HTTP._TCP.LOCAL.")
+    c.ingest(p, 4500000)
+    let events = c.drain()
+    assert events.len() == 1
+    let .ServiceResolved(info) = events[0] else { assert false; return }
+    assert info.fullname == s.fullname && info.addresses == s.addresses
+    c.ingest(s.announcement(true)?, 4500001)
+    assert c.drain() == [ServiceEvent.ServiceRemoved(s.ty.clone(), s.fullname.clone())]
+}
+
+test "reversed address renewal at expiry does not repeat resolution" {
+    let c = Cache.new()
+    let s = fixture_registration("_http._tcp.local.", "Box", "pc.local.", "192.0.2.1,192.0.2.2", 80)?
+    c.watch(s.ty)?
+    c.ingest(s.announcement()?, 0)
+    assert c.drain().len() == 3
+    let reversed = fixture_registration("_http._tcp.local.", "Box", "pc.local.", "192.0.2.2,192.0.2.1", 80)?
+    c.ingest(Packet { response: true, additional: reversed.announcement()?.answers.clone() }, 120000)
+    assert c.drain().is_empty()
+    c.expire(240000)
+    assert c.drain() == [ServiceEvent.ServiceRemoved(s.ty.clone(), s.fullname.clone())]
+}
