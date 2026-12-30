@@ -2,8 +2,9 @@ namespace mdns_sd
 
 // Darwin and Linux use different socket option numbers. All structures here
 // target the little-endian LP64 ABIs supported by native Blood.
-priv const DARWIN: bool = match std.os.target() { .MacOs => true, _ => false }
+priv const DARWIN: bool = std.os.target() is .MacOs
 
+@target(os = "linux", os = "macos")
 pub shareable extern service Multicast {
     priv fn list(mut head: u64) -> i32 fails { std.os.Errno } = "getifaddrs"
     priv fn release(head: u64) = "freeifaddrs"

@@ -1,0 +1,65 @@
+name: Check
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.host }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # To update Blood, change the version and copy the hashes from the release's SHA256SUMS.txt.
+        include:
+          - host: macos-arm64
+            runner: macos-15
+            blood: 0.0.26
+            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+          - host: linux-x86_64
+            runner: ubuntu-24.04
+            blood: 0.0.26
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+          - host: linux-arm64
+            runner: ubuntu-24.04-arm
+            blood: 0.0.26
+            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        env:
+          VERSION: ${{ matrix.blood }}
+          HOST: ${{ matrix.host }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-$HOST.tar.gz"
+          echo "$SHA256  $archive" | shasum -a 256 --check
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Show versions
+        run: |
+          blood --version
+          clang --version
+
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood test --engine native
+      - name: Build the live examples without requiring multicast
+        run: |
+          for entry in integration.main integration.lifecycle.main integration.bg.main integration.conflicts.main; do
+            blood build "$entry" --dev -o "$RUNNER_TEMP/$entry"
+          done

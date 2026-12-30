@@ -1,14 +1,20 @@
 # mdns_sd
 
-Multicast DNS and DNS-based service discovery in Blood for macOS and Linux. Based on [keepsimple1/mdns-sd 0.23.1](https://github.com/keepsimple1/mdns-sd/tree/3edd134). The [platform bindings](network/platform.blood) and [destination parser](network/recvmsg.blood) use direct FFI. Building the package requires Blood 0.0.26 and a compatible Clang.
+Experimental multicast DNS and DNS-based service discovery in Blood for macOS and Linux. Based on [keepsimple1/mdns-sd 0.23.1](https://github.com/keepsimple1/mdns-sd/tree/3edd134). Building the package requires [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and a compatible Clang.
 
 ## Add the package
 
-Include this repository and your application in the same Blood workspace. Add this dependency to the application's `package.blood`.
+In your application's `package.blood`, add the following entry to `deps`. Replace `OWNER/blood-mdns-sd` with the repository path of your Git host or fork.
 
 ```blood
-Dep { name: "mdns_sd", allow_ffi: true }
+Dep {
+    name: "mdns_sd"
+    source: .Git { url: "https://github.com/OWNER/blood-mdns-sd.git", branch: "main" }
+    allow_ffi: true
+}
 ```
+
+Run `blood pkg lock` from your application workspace and commit `package.lock` to pin the resolved commit. For local development, include both packages in the same Blood workspace and omit the `source` field.
 
 Provide `mdns_sd.Live` at the application root. The host must allow multicast and shared UDP binding. The default mDNS port is 5353.
 
@@ -76,24 +82,20 @@ The scoped worker requires at least two pool workers. It opens sockets before th
 
 Background methods enqueue commands. A full 64-entry queue raises `ChannelError.Full`. Drain the 512-entry event channel regularly so the worker can make progress. `recv_timeout` returns `.None` on timeout and raises `ChannelError.Closed` after the channel drains. Execution failures arrive as `.Error` events. Call `shutdown()` and receive through `.Shutdown` to observe explicit shutdown. Leaving the scope also closes the worker.
 
-## Migration guide
+## Platform support and limitations
 
-| Previous API | Current API |
+| Target | Coverage |
 | --- | --- |
-| Positional `ServiceInfo.new` | `Registration.new` with labelled fields from [RegistrationOptions](service.blood) |
-| Mutable publication data in discovery results | `ResolvedService` with service type, instance full name, hostname, port, addresses, properties and TTLs |
-| Comma-separated address strings | `.Auto` by default, `.Explicit(ips)` for a nonempty list of IP addresses, or `.Combined(ips)` to include automatic addresses |
-| `register(info, false)` | Set `probe: false` when creating the registration |
-| `ipv4` and `ipv6` switches | `families: .Both`, `.IPv4` or `.IPv6` |
-| Index zero or a fixed index | `interface_index: .None` or `.Some(index)` |
-| Zero scan interval | `ip_check_interval: .Disabled` or `.Every(seconds)`, defaulting to five seconds |
-| Zero hostname timeout | `resolve_hostname(name, .Forever)` or `.After(milliseconds)` |
-| `poll_scoped`, unscoped `poll`, nested notifications | `poll` and `recv` both deliver [Event](daemon/events.blood). Discovery events carry the link index, including the zone for IPv6 link-local addresses |
-| Public command queue | Call methods such as `client.browse`, `client.register`, `client.request_status` and `client.request_metrics` |
-| Separate monitor drain | Enable `monitor()` and read `.Monitor` in the event stream. Use `monitor(false)` to disable it |
-| Nested optional TXT bytes | `property(key)` returns a borrowed property or `.None`. Its value is `.Flag` or `.Value(bytes)`. Empty bytes remain distinct. `as_text()` returns an option for UTF-8 text |
-| Mutable record kind and payload fields | Match `Record.data` on [RecordData](dns/records.blood). `record.kind()` derives the DNS type |
-| `provide { mdns_sd.Multicast }` | `provide { mdns_sd.Live }` with `needs { mdns_sd.Runtime }` on helpers that drive a daemon |
+| macOS arm64 | Live IPv4 and IPv6 checks. Included in CI. |
+| Linux arm64 | Live IPv4 and IPv6 checks on Debian. Included in CI. |
+| Linux x86-64 | Included in CI. Live multicast still needs verification on this architecture. |
+| Windows and WebAssembly | The compiler rejects use of the live socket bindings. |
+
+The [native bindings](network/platform.blood) assume little-endian 64-bit Darwin or Linux layouts. The [packet metadata parser](network/recvmsg.blood) reads OS-specific control messages. Other architectures are unverified.
+
+- Multicast discovery is link-local. Firewalls, virtual networks and Wi-Fi client isolation can prevent peers from discovering one another.
+- CI builds the live examples. Run the [multicast checks](examples/smoke.md) separately on a host with a multicast-capable dual-stack interface.
+- The API is experimental and may change before 1.0. This port has its own polling and background APIs. Full parity with the Rust crate and interoperability with Bonjour and Avahi have not been verified.
 
 ## Validation and failures
 
@@ -124,5 +126,9 @@ All source folders share the `mdns_sd` namespace. Start with [service registrati
 | [tests/](tests/) | Shared fixtures, tests grouped by behavior, simulations and performance budgets |
 
 Run `blood check`, `blood lint`, `blood test`, `blood test --engine native` and `blood bench`. The [live checks](examples/smoke.md) exercise actual multicast and background tasks. The [simulation tests](tests/simulation_tests.blood) replace the runtime services with a manual clock, fixed jitter, synthetic interfaces and an in-memory transport. [Budget tests](tests/budget_tests.blood) and [destination tests](tests/destination_tests.blood) enforce allocation, copy and step limits on specific fixtures.
+
+## Attribution and license
+
+Han Xu created the original [Rust mdns-sd library](https://github.com/keepsimple1/mdns-sd). Miles Egan maintains the Blood port.
 
 Distributed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
