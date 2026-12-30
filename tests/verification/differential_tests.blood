@@ -126,11 +126,24 @@ test "duplicate refreshes and goodbyes preserve the address set at every step" {
     }
 }
 
-test "known answers use the ceiling of half the advertised TTL" {
-    verify.compare<(u32, u32), bool>(.{ seed: 124, trials: 1024 },
+@tag("property")
+test "known answers use the ceiling of half the advertised TTL" (seed: u64) {
+    verify.compare<(u32, u32), bool>(.{ seed: seed, trials: 128 },
         |mut t: std.Tape| -> (u32, u32) {
-            let ttl = t.draw<u32>()
-            (ttl, if t.pick(2) == 0 { ttl / 2 } else { t.draw<u32>() })
+            let ttl: u32 = match t.pick(8) {
+                0 => 0
+                1 => 1
+                2 => std.u32.MAX
+                _ => t.draw<u32>()
+            }
+            let half = ttl / 2 + ttl % 2
+            let left = match t.pick(4) {
+                0 => if half > 0 { half - 1 } else { 0 }
+                1 => half
+                2 => half + 1
+                _ => t.draw<u32>()
+            }
+            (ttl, left)
         },
         |x: (u32, u32)| -> bool {
             let (ttl, left) = x

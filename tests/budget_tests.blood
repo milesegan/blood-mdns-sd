@@ -64,12 +64,18 @@ priv fn check_deep_chain(input: [u8]) {
 
 test "compressed name pointer chain has bounded work" {
     let chain = std.bytes.Bytes.new()
+    chain.push_bytes(Vec.filled<u8>(12, 0))
     chain.push_byte(0)
-    let previous: u16 = 0
+    let previous: u16 = 12
     for _ in 0..129 {
         let pos = chain.len().to_u16()
         chain.push_u16_be(49152 + previous)
         previous = pos
     }
-    check_deep_chain(chain.view_of())
+    // The first 128 jumps must still reach the root at offset 12.
+    let bytes = chain.view_of()
+    let pos = bytes.len() - 4
+    assert read_name(bytes[0..bytes.len() - 2], mut pos)? == ""
+    assert pos == bytes.len() - 2
+    check_deep_chain(bytes)
 }

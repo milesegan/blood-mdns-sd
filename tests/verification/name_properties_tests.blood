@@ -1,0 +1,86 @@
+namespace mdns_sd
+
+// Seeded tests use eight seeds by default. For a larger run use
+// blood test --tag property --engine native --seeds 1000:1024
+priv fn random_bytes(mut t: std.Tape, n: u64) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for _ in 0..n { data.push(t.draw<u8>()) }
+    data
+}
+
+priv fn random_label(mut t: std.Tape) -> str {
+    let parts = ["a", "Z", "0", ".", "\\", " ", "é", "中", "🖨", "-", "(", ")"]
+    let label = ""
+    let limit = 1 + t.pick(63)
+    while label.len() < limit {
+        let part = parts[t.pick(parts.len())]
+        if label.len() + part.len() > limit { label.push("x") }
+        else { label.push(part) }
+    }
+    label
+}
+
+@tag("property")
+test "instance labels survive escaping and DNS compression" (seed: u64) {
+    verify.property(seed: seed, trials: 48) { mut t =>
+        let raw = random_label(mut t)
+        let parsed = InstanceName.parse(raw) ?? return false
+        let escaped = parsed.escaped()
+        let name = "$escaped._http._tcp.local."
+        let p = Packet { questions: [Question { name: name.clone() }, Question { name: name.clone() }] }
+        let bytes = p.encode() ?? return false
+        let decoded = Packet.decode(bytes) ?? return false
+        decoded == p && instance_name_unescaped(decoded.questions[1].name) == raw
+    }
+}
+
+@tag("property")
+test "conflict suffixes preserve unique valid names through repeated renames" (seed: u64) {
+    verify.property(seed: seed, trials: 32) { mut t =>
+        let host = t.pick(2) == 1
+        let raw = random_label(mut t)
+        let label = InstanceName.parse(raw) ?? return false
+        let tail = if host { ".local." } else { "._http._tcp.local." }
+        let name = label.escaped().to_owned()
+        name.push(tail)
+        let seen: Vec<str> = [name.clone()]
+        for _ in 0..12 {
+            name = renamed(name, host)
+            let wire = std.bytes.Bytes.new()
+            write_name(mut wire, name) ?? return false
+            if seen.contains(name) || !name.ends_with(tail) || wire.len() > 255 { return false }
+            seen.push(name.clone())
+        }
+        true
+    }
+}
+
+priv fn random_txt(mut t: std.Tape) -> Vec<TxtProperty> {
+    let props: Vec<TxtProperty> = []
+    for i in 0..t.pick(7) {
+        let key = "k$i"
+        let value: TxtValue = match t.pick(4) {
+            0 => .Flag
+            1 => .Value([])
+            2 => .Value(random_bytes(mut t, 252))
+            _ => {
+                let n = t.pick(48)
+                .Value(random_bytes(mut t, n))
+            }
+        }
+        props.push(TxtProperty { key: move key, value: move value })
+    }
+    props
+}
+
+@tag("property")
+test "TXT round trips binary empty and flag values with first key precedence" (seed: u64) {
+    verify.property(seed: seed, trials: 48) { mut t =>
+        let props = random_txt(mut t)
+        let input = props.clone()
+        if !props.is_empty() { input.push(TxtProperty.text("K0", "ignored")) }
+        let bytes = encode_txt(input) ?? return false
+        let decoded = decode_txt(bytes) ?? return false
+        decoded == props
+    }
+}

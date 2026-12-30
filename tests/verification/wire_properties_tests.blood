@@ -1,0 +1,176 @@
+namespace mdns_sd
+
+priv fn random_record(mut t: std.Tape, name: str, host: str) -> Record {
+    let data: RecordData = match t.pick(10) {
+        0 => .Address(.V4(std.sys.Ipv4Addr.from_bits(t.draw<u32>())))
+        1 => .Address(.V6(std.sys.Ipv6Addr.from_octets([
+            t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>(),
+            t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>(),
+            t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>(),
+            t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>()])))
+        2 => .Ptr(host.clone())
+        3 => .Cname(host.clone())
+        4 => .Srv(SrvData { target: host.clone(), priority: t.draw<u16>(), weight: t.draw<u16>(), port: t.draw<u16>() })
+        5 => {
+            let n = t.pick(64)
+            let bytes = random_bytes(mut t, n)
+            let raw = std.bytes.Bytes.new()
+            raw.push_byte((n + 2).to_u8())
+            raw.push_str("k=")
+            raw.push_bytes(bytes)
+            .Txt(std.bytes.Bytes.into_vec(move raw))
+        }
+        6 => .Nsec(name.clone(), [0, 1, 64])
+        7 => .Hinfo([1, 65, 1, 66])
+        8 => .Svcb([0, 1, 0])
+        _ => .Https([0, 1, 0])
+    }
+    Record { name: name.clone(), data: move data, ttl: t.draw<u32>(), flush: t.pick(2) == 1 }
+}
+
+// Uncompressed reference layout. Never use the production compression map.
+priv fn plain_record(mut b: std.bytes.Bytes, r: Record) fails { NameError } {
+    write_name(mut b, r.name)?
+    b.push_u16_be(r.kind())
+    b.push_u16_be(if r.flush { 32769 } else { 1 })
+    b.push_u32_be(r.ttl)
+    let data = std.bytes.Bytes.new()
+    match r.data {
+        .Address(ip) => match ip {
+            .V4(v) => data.push_bytes(v.octets())
+            .V6(v) => data.push_bytes(v.octets())
+        }
+        .Ptr(n) => write_name(mut data, n)?
+        .Cname(n) => write_name(mut data, n)?
+        .Srv(s) => {
+            data.push_u16_be(s.priority)
+            data.push_u16_be(s.weight)
+            data.push_u16_be(s.port)
+            write_name(mut data, s.target)?
+        }
+        .Nsec(n, bitmap) => { write_name(mut data, n)?; data.push_bytes(bitmap) }
+        .Txt(raw) => data.push_bytes(raw)
+        .Hinfo(raw) => data.push_bytes(raw)
+        .Svcb(raw) => data.push_bytes(raw)
+        .Https(raw) => data.push_bytes(raw)
+    }
+    b.push_u16_be(data.len().to_u16())
+    b.push_bytes(data.view_of())
+}
+
+priv fn plain_packet(p: Packet) -> Vec<u8> fails { NameError } {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(p.id)
+    let flags: u16 = if p.response { 33792 } else { 0 }
+    if p.truncated { flags += 512 }
+    b.push_u16_be(flags)
+    for n in [p.questions.len(), p.answers.len(), p.authorities.len(), p.additional.len()] { b.push_u16_be(n.to_u16()) }
+    for q in p.questions {
+        write_name(mut b, q.name)?
+        b.push_u16_be(q.kind)
+        b.push_u16_be(if q.unicast { 32769 } else { 1 })
+    }
+    for r in p.answers { plain_record(mut b, r)? }
+    for r in p.authorities { plain_record(mut b, r)? }
+    for r in p.additional { plain_record(mut b, r)? }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mixed_packet(mut t: std.Tape) -> Packet {
+    let p = Packet { id: t.draw<u16>(), response: t.pick(2) == 1, truncated: t.pick(2) == 1 }
+    let raw = random_label(mut t)
+    let label = raw.replace("\\", "\\\\").replace(".", "\\.")
+    let names = ["$label._http._tcp.local.", "_http._tcp.local.", "box.local.", "BOX.local.", "other.local."]
+    for _ in 0..t.pick(5) {
+        p.questions.push(Question { name: names[t.pick(names.len())].clone(), kind: t.draw<u16>(), unicast: t.pick(2) == 1 })
+    }
+    for _ in 0..(1 + t.pick(14)) {
+        let name = names[t.pick(names.len())]
+        let target_name = names[t.pick(names.len())]
+        let r = random_record(mut t, name, target_name)
+        match t.pick(3) {
+            0 => p.answers.push(move r)
+            1 => p.authorities.push(move r)
+            _ => p.additional.push(move r)
+        }
+    }
+    p
+}
+
+@tag("property")
+test "mixed DNS packets round trip with and without compression" (seed: u64) {
+    verify.property(seed: seed, trials: 48) { mut t =>
+        let p = mixed_packet(mut t)
+        let compressed_bytes = p.encode() ?? return false
+        let plain = plain_packet(p) ?? return false
+        let a = Packet.decode(compressed_bytes) ?? return false
+        let b = Packet.decode(plain) ?? return false
+        a == p && b == p && compressed_bytes.len() <= plain.len()
+    }
+}
+
+@tag("property")
+test "bounded datagrams preserve sections and query continuation flags" (seed: u64) {
+    verify.property(seed: seed, trials: 24) { mut t =>
+        let id: u16 = if t.pick(2) == 0 { 0 } else { t.draw<u16>() }
+        let p = Packet { id: id, response: t.pick(2) == 1, truncated: t.pick(2) == 1 }
+        let ty = "_http._tcp.local."
+        if !p.response { p.questions.push(Question { name: ty.clone() }) }
+        for i in 0..(5 + t.pick(20)) {
+            let name = "Box $i._http._tcp.local."
+            if p.response {
+                let r = random_record(mut t, name, "box.local.")
+                match t.pick(3) {
+                    0 => p.answers.push(move r)
+                    1 => p.authorities.push(move r)
+                    _ => p.additional.push(move r)
+                }
+            } else {
+                p.answers.push(Record { name: ty.clone(), ttl: t.draw<u32>(), data: .Ptr(move name) })
+            }
+        }
+        let limit = 128 + t.pick(240)
+        let chunks = p.datagrams(limit) ?? return false
+        let rebuilt = Packet { id: id, response: p.response, truncated: p.truncated }
+        for i in 0..chunks.len() {
+            if chunks[i].len() > limit { return false }
+            let q = Packet.decode(chunks[i]) ?? return false
+            if q.response != p.response || q.id != p.id { return false }
+            if q.truncated != (p.truncated || (!p.response && i + 1 < chunks.len())) { return false }
+            if i == 0 { rebuilt.questions = q.questions.clone() }
+            else if id != 0 {
+                if q.questions != p.questions { return false }
+            } else if !q.questions.is_empty() { return false }
+            for item in q.answers { rebuilt.answers.push(item.clone()) }
+            for item in q.authorities { rebuilt.authorities.push(item.clone()) }
+            for item in q.additional { rebuilt.additional.push(item.clone()) }
+        }
+        rebuilt == p
+    }
+}
+
+@tag("property")
+test "arbitrary DNS input and mutations either fail or decode consistently" (seed: u64) {
+    verify.property(seed: seed, trials: 128) { mut t =>
+        let n = t.pick(513)
+        let bytes = random_bytes(mut t, n)
+        if t.pick(2) == 1 {
+            bytes = mixed_packet(mut t).encode() ?? return false
+            for _ in 0..(1 + t.pick(5)) { bytes[t.pick(bytes.len())] = t.draw<u8>() }
+        }
+        let decoded = Packet.decode(bytes) ?? return true
+        let rebuilt = decoded.encode() catch { PacketError.TooLarge => return true, PacketError.InvalidOwner | PacketError.MalformedPacket => return false }
+        let again = Packet.decode(rebuilt) ?? return false
+        again == decoded
+    }
+}
+
+@tag("property")
+test "compression pointers never reference DNS header bytes" (seed: u64) {
+    verify.property(seed: seed, trials: 32) { mut t =>
+        let offset = t.pick(12).to_u8()
+        let first = t.draw<u8>()
+        let second = t.draw<u8>()
+        invalid_packet([first, second, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 192, offset, 0, 1, 0, 1])
+    }
+}

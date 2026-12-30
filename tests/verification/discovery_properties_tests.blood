@@ -1,0 +1,100 @@
+namespace mdns_sd
+
+// Compare public endpoints as DNS identities and address sets. Wire order
+// and spelling may differ. TXT keys and values must survive unchanged.
+priv fn matches_endpoint(info: ResolvedService, s: Registration) -> bool {
+    if !same(info.fullname, s.fullname) || !same(info.hostname, s.hostname) ||
+       !same(info.service_type, s.ty) || info.port != s.port || info.priority != s.priority ||
+       info.weight != s.weight || info.properties != s.properties || info.addresses.len() != s.addresses.len() {
+        return false
+    }
+    for ip in s.addresses { if !info.addresses.contains(ip) { return false } }
+    true
+}
+
+priv fn change_case(name: str, mut t: std.Tape) -> str {
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        if bytes[i] >= 97 && bytes[i] <= 122 && t.pick(2) == 1 { bytes[i] -= 32 }
+    }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn discovery_case(mut t: std.Tape) -> bool fails { NameError, ConfigError, Error } {
+    let ips: Vec<std.sys.IpAddr> = [.V4(std.sys.Ipv4Addr.from_bits(t.draw<u32>())),
+        .V6(std.sys.Ipv6Addr.from_octets([254,128,0,0,0,0,0,0,0,0,0,0,0,0,0,1]))]
+    let instance = random_label(mut t)
+    let props = random_txt(mut t)
+    let s = Registration.new(service_type: "_http._tcp.local.", instance: instance, hostname: "box.local.",
+        port: t.draw<u16>(), priority: t.draw<u16>(), weight: t.draw<u16>(),
+        addresses: .Explicit(move ips), properties: move props)?
+    let p = s.announcement()?
+    let c = Cache.new()
+    c.watch(change_case(s.ty, mut t))?
+    let records = p.answers.clone()
+    for i in 0..records.len() {
+        let r = records[i].clone()
+        r.name = change_case(r.name, mut t)
+        if r.data is .Ptr(n) { r.data = .Ptr(change_case(n, mut t)) }
+        if r.data is .Srv(srv) {
+            let data = srv.clone()
+            data.target = change_case(srv.target, mut t)
+            r.data = .Srv(move data)
+        }
+        records[i] = move r
+    }
+    // Every packet has its own time of arrival, all before the flush grace period.
+    let now: u64 = 0
+    while !records.is_empty() {
+        let r = records.remove(t.pick(records.len())) ?? return false
+        let packet = if t.pick(2) == 0 { Packet { response: true, answers: [r.clone()] } }
+                     else { Packet { response: true, additional: [r.clone()] } }
+        c.ingest(packet, now)
+        if t.pick(2) == 0 {
+            let count = c.events.len()
+            c.ingest(packet, now)
+            if c.events.len() != count { return false }
+        }
+        now += 1
+    }
+    if c.watches[0].resolved.len() != 1 || !matches_endpoint(c.watches[0].resolved[0], s) { return false }
+    let _ = c.drain()
+    c.ingest(p, now)
+    let unrelated = Record { name: "elsewhere.local.", ttl: 30, data: .Address(.V4(std.sys.Ipv4Addr.from_bits(t.draw<u32>()))) }
+    c.ingest(Packet { response: true, answers: [move unrelated] }, now)
+    c.drain().is_empty() && c.watches[0].resolved.len() == 1 && matches_endpoint(c.watches[0].resolved[0], s)
+}
+
+@tag("property")
+test "case changes permutations duplicates and unrelated records preserve service resolution" (seed: u64) {
+    verify.property(seed: seed, trials: 32) { mut t => discovery_case(mut t) ?? false }
+}
+
+@tag("property")
+test "cache expiry in smaller steps preserves the final snapshot" (seed: u64) {
+    verify.property(seed: seed, trials: 48) { mut t =>
+        let s = sample() ?? return false
+        let p = s.announcement() ?? return false
+        for i in 0..p.answers.len() { p.answers[i].ttl = (1 + t.pick(8)).to_u32() }
+        let direct = Cache.new()
+        let stepped = Cache.new()
+        direct.watch(s.ty) ?? return false
+        stepped.watch(s.ty) ?? return false
+        direct.ingest(p, 0)
+        stepped.ingest(p, 0)
+        let end = t.pick(9001)
+        direct.expire(end)
+        let now: u64 = 0
+        for _ in 0..8 {
+            now += t.pick(end - now + 1)
+            stepped.expire(now)
+        }
+        stepped.expire(end)
+        if direct.entries.len() != stepped.entries.len() { return false }
+        for i in 0..direct.entries.len() {
+            if direct.entries[i].record != stepped.entries[i].record { return false }
+        }
+        direct.watches[0].resolved == stepped.watches[0].resolved &&
+            addresses(direct.entries, direct.owners, s.hostname) == addresses(stepped.entries, stepped.owners, s.hostname)
+    }
+}

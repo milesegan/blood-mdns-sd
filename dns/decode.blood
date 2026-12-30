@@ -18,6 +18,8 @@ priv fn read_name(d: [u8], mut cursor: u64) -> str fails { PacketError }
             if jumps == 0 { cursor = pos + 2 }
             limit = pos
             pos = (n - 192) * 256 + d[pos + 1].to_u64()
+            // The first possible label follows the fixed DNS header.
+            if pos < 12 { fail .MalformedPacket }
             jumps += 1
             continue
         }

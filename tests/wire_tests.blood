@@ -111,3 +111,9 @@ test "splitting a truncated query preserves the continuation on its last datagra
     assert parts.len() > 1
     for bytes in parts { assert Packet.decode(bytes)?.truncated }
 }
+
+test "compression cannot read a label from the DNS transaction ID" {
+    // The ID and flags happen to encode a one-letter name followed by a root.
+    assert invalid_packet([1,65,0,0,0,1,0,0,0,0,0,0,192,0,0,1,0,1])
+    assert invalid_packet([0,0,0,0,0,1,0,0,0,0,0,0,192,11,0,1,0,1])
+}

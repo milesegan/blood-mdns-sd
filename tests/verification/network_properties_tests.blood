@@ -1,0 +1,115 @@
+namespace mdns_sd
+
+// Compare individual leading bits, independently of the production mask.
+priv fn common_prefix(a: [u8], b: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..a.len() {
+        let divisor: u8 = 128
+        while divisor > 0 {
+            if (a[i] / divisor) % 2 != (b[i] / divisor) % 2 { return n }
+            divisor /= 2
+            n += 1
+        }
+    }
+    n
+}
+
+@tag("property")
+test "IPv4 and IPv6 on-link tests agree with leading-bit counts" (seed: u64) {
+    verify.property(seed: seed, trials: 96) { mut t =>
+        let v6 = t.pick(2) == 1
+        let size: u64 = if v6 { 16 } else { 4 }
+        let bits = size * 8
+        let prefix = t.pick(bits + 1)
+        let local = random_bytes(mut t, size)
+        let remote = local.clone()
+        let masks: Vec<u8> = [0,128,192,224,240,248,252,254,255]
+        let mask: Vec<u8> = []
+        for i in 0..size {
+            if i < prefix / 8 { mask.push(255) }
+            else if i == prefix / 8 { mask.push(masks[prefix % 8]) }
+            else { mask.push(0) }
+        }
+        // Concentrate differences at the last network bit and first host bit.
+        let flip = match t.pick(4) {
+            0 => prefix
+            1 => if prefix > 0 { prefix - 1 } else { 0 }
+            2 => t.pick(bits)
+            _ => bits
+        }
+        if flip < bits {
+            let i = flip / 8
+            remote[i] = remote[i] ^ (masks[flip % 8] ^ masks[flip % 8 + 1])
+        }
+        let a = parse_ip(local, v6) ?? return false
+        let b = parse_ip(remote, v6) ?? return false
+        let iface = Interface { name: "test", index: 7, addresses: [a], masks: [move mask] }
+        on_link(iface, b) == (common_prefix(local, remote) >= prefix)
+    }
+}
+
+// Encode a native cmsghdr preceded by a variable-size unrelated message.
+// LP64 Linux has an eight-byte length and Darwin has a four-byte length.
+priv fn control_header(mut data: std.bytes.Bytes, darwin: bool, payload: u64, level: u32, kind: u32) {
+    if darwin { data.push_u32_le((12 + payload).to_u32()) }
+    else { data.push_u64_le(16 + payload) }
+    data.push_u32_le(level)
+    data.push_u32_le(kind)
+}
+
+@tag("property")
+test "packet info survives alignment and rejects truncated payloads on both ABIs" (seed: u64) {
+    verify.property(seed: seed, trials: 64) { mut t =>
+        let darwin = t.pick(2) == 1
+        let v6 = t.pick(2) == 1
+        let width: u64 = if darwin { 4 } else { 8 }
+        let b = std.bytes.Bytes.new()
+        let extra = t.pick(24)
+        control_header(mut b, darwin, extra, 1, 1)
+        b.push_bytes(random_bytes(mut t, extra))
+        while b.len() % width != 0 { b.push_byte(0) }
+        let start = b.len()
+        let raw = random_bytes(mut t, if v6 { 16 } else { 4 })
+        if v6 {
+            control_header(mut b, darwin, 20, 41, if darwin { 46 } else { 50 })
+            b.push_bytes(raw)
+            b.push_u32_le(t.draw<u32>())
+        } else {
+            control_header(mut b, darwin, 12, 0, if darwin { 26 } else { 8 })
+            b.push_u32_le(t.draw<u32>())
+            b.push_u32_le(t.draw<u32>())
+            b.push_bytes(raw)
+        }
+        let cut = t.pick(b.len())
+        // Keep all bytes accessible but declare a short payload. Padding
+        // and following messages cannot supply missing packet info bytes.
+        let short = b.view_of().to_vec()
+        short[start] -= (1 + t.pick(if v6 { 20 } else { 12 })).to_u8()
+        if destination_ip(short, darwin, v6).is_some() { return false }
+        let bytes = b.view_of()
+        let expected = parse_ip(raw, v6) ?? return false
+        destination_ip(bytes, darwin, v6) == .Some(expected) &&
+            destination_ip(bytes, darwin, !v6).is_none() &&
+            destination_ip(bytes[0..cut], darwin, v6).is_none()
+    }
+}
+
+@tag("property")
+test "arbitrary control buffers cannot yield a destination absent from the input" (seed: u64) {
+    verify.property(seed: seed, trials: 96) { mut t =>
+        let n = t.pick(129)
+        let raw = random_bytes(mut t, n)
+        for darwin in [false, true] {
+            for v6 in [false, true] {
+                let .Some(ip) = destination_ip(raw, darwin, v6) else { continue }
+                let size: u64 = if v6 { 16 } else { 4 }
+                if is_v6(ip) != v6 || n < size { return false }
+                let present = for i in 0..=(n - size) {
+                    if parse_ip(raw[i..i + size], v6) == .Some(ip) { break true }
+                } else { false }
+                if !present { return false }
+            }
+        }
+        true
+    }
+}
