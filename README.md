@@ -4,12 +4,12 @@ Experimental multicast DNS and DNS-based service discovery in Blood for macOS an
 
 ## Add the package
 
-In your application's `package.blood`, add the following entry to `deps`. Replace `OWNER/blood-mdns-sd` with the repository path of your Git host or fork.
+In your application's `package.blood`, add the following entry to `deps`.
 
 ```blood
 Dep {
     name: "mdns_sd"
-    source: .Git { url: "https://github.com/OWNER/blood-mdns-sd.git", branch: "main" }
+    source: .Git { url: "https://github.com/milesegan/blood-mdns-sd.git", tag: "v0.1.0" }
     caps: [.Scheduler]
     allow_ffi: true
 }
