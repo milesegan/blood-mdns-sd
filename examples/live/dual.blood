@@ -1,44 +1,48 @@
 namespace integration
 
-priv fn run(name: str, v6: bool) needs { mdns_sd.Multicast } fails { mdns_sd.Error } {
-    let all = mdns_sd.interfaces()?
+priv fn run(name: str, v6: bool) needs { mdns_sd.Runtime } fails { mdns_sd.Error, mdns_sd.ConfigError, mdns_sd.NameError } {
+    let all = mdns_sd.interfaces() catch { err => fail mdns_sd.Error.Io(err) }
     let index: u32 = 0
     for iface in all { if iface.name == name { index = iface.index } }
-    if index == 0 { fail .Network }
-    let opts = mdns_sd.Options { port: 15358, interface_index: index, ipv4: !v6, ipv6: v6 }
+    if index == 0 { fail mdns_sd.Error.Invariant }
+    let opts = mdns_sd.Options { port: 15358, interface_index: .Some(index), families: if v6 { .IPv6 } else { .IPv4 } }
     let publisher = mdns_sd.ServiceDaemon.new(opts)?
     defer mdns_sd.ServiceDaemon.shutdown(move publisher)
     let browser = mdns_sd.ServiceDaemon.new(opts)?
     defer mdns_sd.ServiceDaemon.shutdown(move browser)
-    let s = mdns_sd.ServiceInfo.new("_bloodtest._tcp.local.", "Demo", "demo.local.", "", 8080)?
+    let s = mdns_sd.Registration.new(
+        service_type: "_bloodtest._tcp.local.", instance: "Demo",
+        hostname: "demo.local.", port: 8080
+    )?
     publisher.register(s)?
-    browser.browse(s.ty)?
+    browser.browse(s.service_type().to_owned())?
     let found = false
     let start = std.perf.now_ns()
     while std.perf.now_ns() - start < 4000000000 {
         let _ = publisher.poll(10)?
-        for event in browser.poll_scoped(20)? {
-            if event.index != index { continue }
-            if event.event is .ServiceResolved(info) {
+        for event in browser.poll(20)? {
+            if event is .Resolved(zone, info) {
+                if zone != index { continue }
                 if info.port == 8080 && !info.addresses.is_empty() {
                     for ip in info.addresses {
-                        if ip is .V6(_) { if !v6 { fail .InvalidAddress } }
-                        else if v6 { fail .InvalidAddress }
+                        if ip is .V6(_) { if !v6 { fail mdns_sd.ConfigError.InvalidAddress } }
+                        else if v6 { fail mdns_sd.ConfigError.InvalidAddress }
                     }
                     found = true
-                    let _ = publisher.unregister(s.fullname)?
+                    let _ = publisher.unregister(s.fullname().to_owned())?
                 }
             }
-            if event.event is .ServiceRemoved(_, instance) {
-                if found && instance == s.fullname { return }
+            if event is .Removed(zone, _, instance) {
+                if zone != index { continue }
+                if found && instance == s.fullname().to_owned() { return }
             }
         }
     }
-    fail .Network
+    fail mdns_sd.Error.Invariant
 }
 
-pub fn main() fails { mdns_sd.Error } {
-    provide { std.sys.Host, mdns_sd.Multicast } {
+pub fn main() fails { mdns_sd.Error, mdns_sd.ConfigError, mdns_sd.NameError } {
+    provide { std.sys.Host, mdns_sd.Live } {
         let args = std.os.args()
         let name = if !args.is_empty() { args[0].clone() } else if std.os.target() is .MacOs { "en0" } else { "eth0" }
         run(name, false)?

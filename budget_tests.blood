@@ -1,0 +1,75 @@
+namespace mdns_sd
+
+// Measure protocol work only. Construct inputs outside the measured call.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 10000)
+priv fn check_routing(st: State, iface: Interface, ip: std.sys.IpAddr, p: Packet, r: Record) {
+    assert matches(.Index(iface.index), iface, false)
+    assert !is_v6(ip) && !link_local(ip)
+    assert on_link(iface, .V4(std.sys.Ipv4Addr.from_octets([192,0,2,17])))
+    assert known(p, r)
+    assert wait_ms(st, 100, 0) == 0
+}
+
+@budget(max_heap_allocs: 64, max_buffer_copies: 64, max_steps: 120000)
+priv fn check_codec(p: Packet) fails { PacketError } {
+    let bytes = p.encode()?
+    let decoded = Packet.decode(bytes)?
+    assert decoded == p
+    assert !disputed(p.answers, decoded.answers, p.answers[0].name)
+}
+
+@budget(max_heap_allocs: 4, max_buffer_copies: 4, max_steps: 10000)
+priv fn check_pointer_loop(input: [u8]) {
+    let _ = Packet.decode(input) ?? return
+    assert false
+}
+
+test "protocol budgets on dual stack service and malformed pointer" {
+    let p = sample()?.announcement()?
+    let st = State { options: Options {}, loop4: true, loop6: true }
+    defer discard_state(move st)
+    let link = fixture_link(1, "192.0.2.1")?
+    defer discard_link(move link)
+    check_routing(st, link.iface, link.iface.addresses[0], p, p.answers[0])
+    let c = Cache.new()
+    c.ingest(p, 0)
+    check_lookup(c, sample()?)
+    check_codec(p)?
+    let alternate = sample()?
+    alternate.set_port(81)
+    check_conflict(p, alternate.announcement()?, alternate.fullname)
+    check_pointer_loop([0,0,0,0,0,1,0,0,0,0,0,0,192,12,0,1,0,1])
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 10000)
+priv fn check_lookup(c: Cache, s: Registration) {
+    assert has_address(c.entries, c.owners, "PC.LOCAL.")
+    assert !has_address(c.entries, c.owners, "missing.local.")
+    assert s.property("PATH").is_some()
+    assert s.property("missing").is_none()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 20000)
+priv fn check_conflict(original: Packet, other: Packet, name: str) {
+    assert disputed(original.answers, other.answers, name)
+    assert !disputed(original.answers, original.answers, name)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 40000)
+priv fn check_deep_chain(input: [u8]) {
+    let pos = input.len() - 2
+    let _ = read_name(input, mut pos) ?? return
+    assert false
+}
+
+test "compressed name pointer chain has bounded work" {
+    let chain = std.bytes.Bytes.new()
+    chain.push_byte(0)
+    let previous: u16 = 0
+    for _ in 0..129 {
+        let pos = chain.len().to_u16()
+        chain.push_u16_be(49152 + previous)
+        previous = pos
+    }
+    check_deep_chain(chain.view_of())
+}

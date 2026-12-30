@@ -12,7 +12,7 @@ test "compress repeated owner and suffix" {
 test "compression resets across response packets" {
     let p = Packet { response: true }
     for i in 0..42 {
-        p.answers.push(Record { name: "_http._tcp.local.", target: "Service $i._http._tcp.local.", kind: PTR, ttl: 4500 })
+        p.answers.push(Record { name: "_http._tcp.local.", data: .Ptr("Service $i._http._tcp.local."), ttl: 4500 })
     }
     let chunks = p.datagrams(512)?
     assert chunks.len() >= 2
@@ -29,7 +29,7 @@ test "compression resets across response packets" {
 test "known answer query continuation" {
     let p = Packet { questions: [Question { name: "_http._tcp.local." }] }
     for i in 0..32 {
-        p.answers.push(Record { name: "_http._tcp.local.", target: "Test $i._http._tcp.local.", kind: PTR, ttl: 2400 })
+        p.answers.push(Record { name: "_http._tcp.local.", data: .Ptr("Test $i._http._tcp.local."), ttl: 2400 })
     }
     let parts = p.datagrams(180)?
     assert parts.len() > 1
@@ -42,8 +42,8 @@ test "known answer query continuation" {
 
 test "large TXT stays whole as single oversized record" {
     let props: Vec<TxtProperty> = []
-    for i in 0..4 { props.push(TxtProperty { key: "k$i", value: .Some(Vec.filled<u8>(220, 1)) }) }
-    let s = ServiceInfo.new("_http._tcp.local.", "Large", "pc.local.", "127.0.0.1", 80, props)?
+    for i in 0..4 { props.push(TxtProperty { key: "k$i", value: .Value(Vec.filled<u8>(220, 1)) }) }
+    let s = fixture_registration("_http._tcp.local.", "Large", "pc.local.", "127.0.0.1", 80, props)?
     let p = s.announcement()?
     let parts = split_packet(p, 512, 8952)?
     let seen = false
@@ -51,8 +51,9 @@ test "large TXT stays whole as single oversized record" {
         let part = Packet.decode(bytes)?
         assert !part.answers.is_empty()
         if bytes.len() > 512 {
-            assert part.answers.len() == 1 && part.answers[0].kind == TXT
-            assert decode_txt(part.answers[0].data)? == props
+            assert part.answers.len() == 1 && part.answers[0].kind() == TXT
+            let .Txt(raw) = part.answers[0].data else { assert false; return }
+            assert decode_txt(raw)? == props
             seen = true
         }
     }
@@ -60,13 +61,13 @@ test "large TXT stays whole as single oversized record" {
 }
 
 test "negative host replies include the actual address bitmap" {
-    let s = ServiceInfo.new("_http._tcp.local.", "A", "h.local.", "127.0.0.1", 10)?
+    let s = fixture_registration("_http._tcp.local.", "A", "h.local.", "127.0.0.1", 10)?
     let kinds: Vec<u16> = [AAAA, SVCB, HTTPS]
     for kind in kinds {
         let q = Packet { questions: [Question { name: "H.LOCAL.", kind: kind }] }
         let p = response(s, q, false)?
-        assert p.answers.len() == 1 && p.answers[0].kind == NSEC
-        assert p.answers[0].data == [0,1,64]
+        assert p.answers.len() == 1 && p.answers[0].kind() == NSEC
+        assert p.answers[0].data == .Nsec(s.hostname.clone(), [0,1,64])
         assert Packet.decode(p.encode()?)? == p
     }
 }
@@ -94,8 +95,8 @@ test "name conflict suffixes and UTF-8 label limit" {
 test "simultaneous probe order depends on sorted RDATA" {
     let s = sample()?
     let p = s.announcement()?
-    let q = p.clone()
-    q.answers[2].port += 1
+    s.port += 1
+    let q = s.announcement()?
     assert loses_probe(p.answers, q.answers, s.fullname)?
     assert !loses_probe(q.answers, p.answers, s.fullname)?
     assert !loses_probe(p.answers, p.answers, s.hostname)?
@@ -104,15 +105,17 @@ test "simultaneous probe order depends on sorted RDATA" {
     assert !disputed(p.answers, q.answers, s.fullname)
 }
 
-priv fn fixture_link(index: u32, ip: str) -> Link fails { Error } {
+priv fn fixture_link(index: u32, ip: str) -> Link fails { ConfigError } {
     let v = std.sys.IpAddr.parse(ip) ?? fail .InvalidAddress
     let iface = Interface { name: "en$index", index: index, addresses: [v], masks: [[255,255,255,0]] }
-    Link { iface: move iface, v4: 42 }
+    Link { iface: move iface, v4: .Some(Socket { fd: 42 }) }
 }
 
 test "registration and known answers stay on their own interface" {
     let a = fixture_link(1, "192.0.2.1")?
+    defer discard_link(move a)
     let b = fixture_link(2, "198.51.100.1")?
+    defer discard_link(move b)
     let s = sample()?
     let local = localize(s, a)
     assert local.addresses.len() == 1
@@ -123,6 +126,7 @@ test "registration and known answers stay on their own interface" {
     assert a.cache.queries(0)[0].answers.len() == 1
     assert b.cache.queries(0)[0].answers.is_empty()
     s.addresses.clear()
+    s.addr_auto = true
     s.interfaces = [IfKind.IndexV4(2)]
     assert localize(s, a).addresses.is_empty()
     assert localize(s, b).addresses == b.iface.addresses
@@ -133,11 +137,14 @@ test "IPv6 scoped destination and link-local filtering" {
     assert addr.scope_id() == 12
     assert addr.ip().text() == "ff02::fb"
     let a = fixture_link(12, "192.0.2.1")?
-    a.v6 = 43
+    defer discard_link(move a)
+    let previous = std.mem.replace(mut a.v6, .Some(Socket { fd: 43 }))
+    if move previous is .Some(old) { let Socket { fd } = move old }
     a.iface.addresses.push(std.sys.IpAddr.parse("fe80::1234")?)
     a.iface.addresses.push(std.sys.IpAddr.parse("2001:db8::1234")?)
     let s = sample()?
     s.addresses.clear()
+    s.addr_auto = true
     s.link_local_only = true
     assert localize(s, a).addresses == [std.sys.IpAddr.parse("fe80::1234")?]
 }
@@ -160,8 +167,8 @@ test "cache updates live subtypes without changing the instance" {
 
 test "alias and host info records round trip" {
     let p = Packet { response: true, answers: [
-        Record { kind: CNAME, name: "alias.local.", target: "box.local.", ttl: 10 },
-        Record { kind: HINFO, name: "box.local.", data: [1,65,1,66], ttl: 10 }
+        Record { name: "alias.local.", data: .Cname("box.local."), ttl: 10 },
+        Record { name: "box.local.", data: .Hinfo([1,65,1,66]), ttl: 10 }
     ] }
     assert Packet.decode(p.encode()?)? == p
 }
@@ -180,27 +187,33 @@ test "multicast response rate limit separates families and probe defense" {
     let p = sample()?.announcement()?
     let rr = p.answers.clone()
     rate_limit(mut recent, mut rr, false, 100, 1000)
+    remember(mut recent, rr, false, 100)
     assert rr.len() == p.answers.len()
     rate_limit(mut recent, mut rr, true, 110, 1000)
+    remember(mut recent, rr, true, 110)
     assert rr.len() == p.answers.len()
     rate_limit(mut recent, mut rr, false, 120, 250)
     assert rr.is_empty()
     rr = p.answers.clone()
     rate_limit(mut recent, mut rr, false, 350, 250)
+    remember(mut recent, rr, false, 350)
     assert rr.len() == p.answers.len()
     rate_limit(mut recent, mut rr, false, 1100, 1000)
     assert rr.is_empty()
 }
 
 test "fast re-registration cancels delayed goodbye" {
-    let link = fixture_link(1, "192.0.2.1")?
-    let s = sample()?
-    install(mut link, s, 1000)
-    let item = link.services.pop()?
-    link.withdrawals.push(Withdrawal { item: move item, due: 1200 })
-    install(mut link, s, 1100)
-    assert link.withdrawals.is_empty()
-    assert link.services.len() == 1
+    provide { Clock.Live, Jitter.Live } {
+        let link = fixture_link(1, "192.0.2.1")?
+        defer discard_link(move link)
+        let s = sample()?
+        install(mut link, s, 1000)
+        let item = link.services.pop()?
+        link.withdrawals.push(Withdrawal { item: move item, due: 1200 })
+        install(mut link, s, 1100)
+        assert link.withdrawals.is_empty()
+        assert link.services.len() == 1
+    }
 }
 
 test "unrelated PTR filtered while subtype-only answer accepted" {
@@ -213,13 +226,28 @@ test "unrelated PTR filtered while subtype-only answer accepted" {
 }
 
 test "cache-only browse terminates without scheduling queries" {
-    let st = State { options: Options {}, loop4: true, loop6: true }
-    st.links.push(fixture_link(2, "192.0.2.1")?)
-    let s = sample()?
-    st.links[0].cache.ingest(s.announcement()?, now_ms())
-    start_search(mut st, SearchSpec { name: s.ty.clone(), mode: .CacheOnly, subtypes: true, deadline: std.u64.MAX })?
-    assert st.events.len() == 4
-    assert st.events[3].event == .SearchStopped(s.ty.clone())
-    assert st.links[0].cache.watches.is_empty()
-    assert st.searches.is_empty()
+    provide { Clock.Live, Jitter.Live } {
+        let st = State { options: Options {}, loop4: true, loop6: true }
+        defer discard_state(move st)
+        st.links.push_linear(fixture_link(2, "192.0.2.1")?)
+        let s = sample()?
+        st.links[0].cache.ingest(s.announcement()?, now_ms())
+        start_search(mut st, SearchSpec { name: s.ty.clone(), mode: .CacheOnly, subtypes: true, deadline: .None })?
+        assert st.events.len() == 4
+        assert st.events[3] == .SearchStopped(s.ty.clone())
+        assert st.links[0].cache.watches.is_empty()
+        assert st.searches.is_empty()
+    }
+}
+
+// These descriptors are synthetic. Never pass them to the host.
+priv fn discard_link(move link: Link) {
+    let Link { v4, v6, .. } = move link
+    if move v4 is .Some(s) { let Socket { fd } = move s }
+    if move v6 is .Some(s) { let Socket { fd } = move s }
+}
+
+priv fn discard_state(move st: State) {
+    let State { links, .. } = move st
+    Vec.drain_with(move links) { move link => discard_link(move link) }
 }

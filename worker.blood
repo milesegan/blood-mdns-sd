@@ -1,74 +1,63 @@
 namespace mdns_sd
 
 /// Ordered commands for a daemon running on a scoped task.
-pub enum Command {
-    Register(ServiceInfo)
+priv enum Command {
+    Register(Registration)
     Unregister(str)
     Browse(str)
     BrowseWith(str, BrowseOptions)
     StopBrowse(str)
-    Resolve(str, u32)
+    Resolve(str, Timeout)
     StopResolve(str)
     Verify(str, u32)
     Enable(IfKind)
     Disable(IfKind)
-    MaxPacket(IfKind, u64)
-    MaxName(u64)
-    CheckInterval(u32)
+    MaxPacket(IfKind, PacketLimit)
+    MaxName(ServiceNameLimit)
+    CheckInterval(ScanInterval)
     AcceptUnsolicited(bool)
     IncludeAppleP2p(bool)
     LoopV4(bool)
     LoopV6(bool)
-    Monitor
+    Monitor(bool)
     Status
     Metrics
 }
 
-@derive(Eq, Show)
-pub enum Notification {
-    Discovery(ScopedEvent)
-    Monitor(DaemonEvent)
-    Unregistered(str, bool)
-    Status(Vec<SocketState>)
-    Metrics(Metrics)
-    Error(Error)
-    Shutdown
-}
-
 pub linear struct Background {
     priv commands: std.sync.Sink<Command>
-    priv events: std.sync.Receiver<Notification>
+    priv events: std.sync.Receiver<Event>
 }
 
-priv fn dispatch(mut d: ServiceDaemon, cmd: Command, out: std.sync.Channel<Notification>) needs { Multicast } fails { Error } {
+priv fn dispatch(mut d: ServiceDaemon, cmd: Command, out: std.sync.Channel<Event>) needs { Runtime } fails { Error } {
     match cmd {
         .Register(s) => d.register(s)?
         .Unregister(name) => {
             let removed = d.unregister(name)?
             let _ = out.send(.Unregistered(name.clone(), removed))
         }
-        .Browse(name) => d.browse(name)?
-        .BrowseWith(name, opts) => d.browse_with(name, opts)?
+        .Browse(name) => d.browse(name) catch { err => fail .Name(err) }
+        .BrowseWith(name, opts) => d.browse_with(name, opts) catch { err => fail .Name(err) }
         .StopBrowse(name) => d.stop_browse(name)
-        .Resolve(name, ms) => d.resolve_hostname(name, ms)?
+        .Resolve(name, ms) => d.resolve_hostname(name, ms) catch { err => fail .Name(err) }
         .StopResolve(name) => d.stop_resolve_hostname(name)
         .Verify(name, ms) => d.verify(name, ms)?
         .Enable(kind) => d.enable_interface(kind)?
         .Disable(kind) => d.disable_interface(kind)?
-        .MaxPacket(kind, size) => d.set_max_packet_size(kind, size)?
-        .MaxName(n) => d.set_service_name_len_max(n)?
+        .MaxPacket(kind, size) => d.set_max_packet_size(kind, size)
+        .MaxName(n) => d.set_service_name_len_max(n)
         .CheckInterval(n) => d.set_ip_check_interval(n)
         .AcceptUnsolicited(on) => d.accept_unsolicited(on)
         .IncludeAppleP2p(on) => d.include_apple_p2p(on)?
         .LoopV4(on) => d.set_multicast_loop_v4(on)?
         .LoopV6(on) => d.set_multicast_loop_v6(on)?
-        .Monitor => { let _ = d.monitor() }
+        .Monitor(on) => d.monitor(on)
         .Status => { let _ = out.send(.Status(d.status())) }
         .Metrics => { let _ = out.send(.Metrics(d.get_metrics())) }
     }
 }
 
-priv fn serve(options: Options, commands: std.sync.Channel<Command>, events: std.sync.Channel<Notification>) needs { Multicast } fails { Error } {
+priv fn serve(options: Options, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>) needs { Runtime } fails { Error } {
     let d = ServiceDaemon.new(options)?
     defer ServiceDaemon.shutdown(move d)
     let _ = events.send(.Status(d.status()))
@@ -82,28 +71,23 @@ priv fn serve(options: Options, commands: std.sync.Channel<Command>, events: std
                 }
                 .Err(.Empty) => break
                 .Err(.Closed) => {
-                    for event in d.state.events { let _ = events.send(.Discovery(event.clone())) }
-                    for event in d.state.monitor { let _ = events.send(.Monitor(event.clone())) }
+                    let pending = std.mem.replace(mut d.state.events, [])
+                    for event in move pending { let _ = events.send(move event) }
                     for spec in d.state.searches {
-                        let stop = ScopedEvent { index: 0, event: .SearchStopped(spec.name.clone()) }
-                        let _ = events.send(.Discovery(move stop))
+                        let _ = events.send(.SearchStopped(spec.name.clone()))
                     }
                     return
                 }
             }
         }
-        for event in d.poll_scoped(25)? {
-            if events.send(.Discovery(event.clone())) is .Err(_) { return }
-        }
-        if d.state.monitoring {
-            for event in d.monitor() {
-                if events.send(.Monitor(event.clone())) is .Err(_) { return }
-            }
+        let pending = d.poll(25)?
+        for event in move pending {
+            if events.send(move event) is .Err(_) { return }
         }
     }
 }
 
-priv fn run_worker(options: Options, commands: std.sync.Channel<Command>, events: std.sync.Channel<Notification>) needs { Multicast } {
+priv fn run_worker(options: Options, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>) needs { Runtime } {
     defer std.sync.Channel.close(events)
     defer std.sync.Channel.close(commands)
     serve(options, commands, events) catch { err => { let _ = events.send(.Error(err)) } }
@@ -117,11 +101,11 @@ priv fn release_background(move b: Background) {
 }
 
 /// The worker owns the daemon and joins on every exit, including a failing body.
-pub fn with_daemon<R>(options: Options, body: Background -> Result<R, Error> from {}) -> R needs { Multicast, std.tasks.Tasks } fails { Error } {
-    if std.tasks.Tasks.width() < 2 { fail .InvalidOption }
+pub fn with_daemon<R>(options: Options, body: Background -> Result<R, Error> from {}) -> R needs { Runtime, std.tasks.Tasks } fails { Error } {
+    if std.tasks.Tasks.width() < 2 { fail .Config(.InvalidOption) }
     let commands = std.sync.Channel.new<Command>(64)
     defer std.sync.Channel.release(move commands)
-    let events = std.sync.Channel.new<Notification>(512)
+    let events = std.sync.Channel.new<Event>(512)
     defer std.sync.Channel.release(move events)
     let rx = events.with_receiver { r => r.share() }
     let b = Background { commands: commands.sink(), events: move rx }
@@ -131,7 +115,7 @@ pub fn with_daemon<R>(options: Options, body: Background -> Result<R, Error> fro
         defer std.tasks.Task.join_ok(move worker)
         defer std.sync.Channel.close(events)
         defer std.sync.Channel.close(commands)
-        let ready = b.recv()?
+        let ready = b.recv() catch { err => fail .Channel(err) }
         if ready is .Error(err) { fail err }
         let result = body(b)
         match move result {
@@ -141,19 +125,19 @@ pub fn with_daemon<R>(options: Options, body: Background -> Result<R, Error> fro
     }
 }
 
-pub fn Background.send(b: Background, move cmd: Command) fails { Error } {
+priv fn Background.send(b: Background, move cmd: Command) fails { ChannelError } {
     match b.commands.try_send(move cmd) {
         .Ok(_) => ()
         .Err(.Closed { .. }) => fail .Closed
-        .Err(.Full { .. }) => fail .Again
+        .Err(.Full { .. }) => fail .Full
     }
 }
 
-pub fn Background.recv(b: Background) -> Notification fails { Error } {
+pub fn Background.recv(b: Background) -> Event fails { ChannelError } {
     b.events.recv() ?? fail .Closed
 }
 
-pub fn Background.recv_timeout(b: Background, ms: u32) -> Option<Notification> fails { Error } {
+pub fn Background.recv_timeout(b: Background, ms: u32) -> Option<Event> fails { ChannelError } {
     let result = b.events.recv_timeout(ms.to_u64() * 1000000)
     match result {
         .Ok(event) => .Some(event.clone())
@@ -162,8 +146,91 @@ pub fn Background.recv_timeout(b: Background, ms: u32) -> Option<Notification> f
     }
 }
 
-
 /// Stop accepting new commands. Queued operations finish before Shutdown.
 pub fn Background.shutdown(b: Background) {
     std.sync.Sink.close(b.commands)
+}
+
+pub fn Background.register(b: Background, s: Registration) fails { ChannelError } {
+    b.send(.Register(s.clone()))?
+}
+
+pub fn Background.unregister(b: Background, name: str) fails { ChannelError } {
+    b.send(.Unregister(name.clone()))?
+}
+
+pub fn Background.browse(b: Background, ty: str) fails { ChannelError } {
+    b.send(.Browse(ty.clone()))?
+}
+
+pub fn Background.browse_with(b: Background, ty: str, opts: BrowseOptions) fails { ChannelError } {
+    b.send(.BrowseWith(ty.clone(), opts))?
+}
+
+pub fn Background.browse_cache(b: Background, ty: str) fails { ChannelError } {
+    b.browse_with(ty, BrowseOptions { cache_only: true })?
+}
+
+pub fn Background.stop_browse(b: Background, ty: str) fails { ChannelError } {
+    b.send(.StopBrowse(ty.clone()))?
+}
+
+pub fn Background.resolve_hostname(b: Background, name: str, timeout: Timeout = .Forever) fails { ChannelError } {
+    b.send(.Resolve(name.clone(), timeout))?
+}
+
+pub fn Background.stop_resolve_hostname(b: Background, name: str) fails { ChannelError } {
+    b.send(.StopResolve(name.clone()))?
+}
+
+pub fn Background.verify(b: Background, name: str, ms: u32 = 1000) fails { ChannelError } {
+    b.send(.Verify(name.clone(), ms))?
+}
+
+pub fn Background.enable_interface(b: Background, kind: IfKind) fails { ChannelError } {
+    b.send(.Enable(kind.clone()))?
+}
+
+pub fn Background.disable_interface(b: Background, kind: IfKind) fails { ChannelError } {
+    b.send(.Disable(kind.clone()))?
+}
+
+pub fn Background.set_max_packet_size(b: Background, kind: IfKind, size: PacketLimit) fails { ChannelError } {
+    b.send(.MaxPacket(kind.clone(), size))?
+}
+
+pub fn Background.set_service_name_len_max(b: Background, size: ServiceNameLimit) fails { ChannelError } {
+    b.send(.MaxName(size))?
+}
+
+pub fn Background.set_ip_check_interval(b: Background, interval: ScanInterval) fails { ChannelError } {
+    b.send(.CheckInterval(interval))?
+}
+
+pub fn Background.accept_unsolicited(b: Background, enabled: bool) fails { ChannelError } {
+    b.send(.AcceptUnsolicited(enabled))?
+}
+
+pub fn Background.include_apple_p2p(b: Background, enabled: bool) fails { ChannelError } {
+    b.send(.IncludeAppleP2p(enabled))?
+}
+
+pub fn Background.set_multicast_loop_v4(b: Background, enabled: bool) fails { ChannelError } {
+    b.send(.LoopV4(enabled))?
+}
+
+pub fn Background.set_multicast_loop_v6(b: Background, enabled: bool) fails { ChannelError } {
+    b.send(.LoopV6(enabled))?
+}
+
+pub fn Background.monitor(b: Background, enabled: bool = true) fails { ChannelError } {
+    b.send(.Monitor(enabled))?
+}
+
+pub fn Background.request_status(b: Background) fails { ChannelError } {
+    b.send(.Status)?
+}
+
+pub fn Background.request_metrics(b: Background) fails { ChannelError } {
+    b.send(.Metrics)?
 }

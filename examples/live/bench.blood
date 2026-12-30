@@ -1,0 +1,29 @@
+namespace integration.bench
+
+pub fn bench_codec(mut b: std.perf.Bencher) -> u64 {
+    let reg = mdns_sd.Registration.new(service_type: "_http._tcp.local.", instance: "Desk",
+        hostname: "pc.local.", port: 80, addresses: .Explicit([.V4(std.sys.Ipv4Addr.from_octets([192,0,2,1]))])) ?? return 0
+    let packet = reg.announcement() ?? return 0
+    let sum: u64 = 0
+    while b.step() {
+        let bytes = packet.encode() ?? return 0
+        let decoded = mdns_sd.Packet.decode(bytes) ?? return 0
+        sum += decoded.answers.len()
+    }
+    sum
+}
+
+pub fn bench_cache_snapshot(mut b: std.perf.Bencher) -> u64 {
+    let c = mdns_sd.Cache.new()
+    for i in 0..64 {
+        let reg = mdns_sd.Registration.new(service_type: "_http._tcp.local.", instance: "Desk $i",
+            hostname: "pc-$i.local.", port: 80, addresses: .Explicit([.V4(std.sys.Ipv4Addr.from_octets([192,0,2,1]))])) ?? return 0
+        c.ingest(reg.announcement() ?? return 0, 0)
+    }
+    let sum: u64 = 0
+    while b.step() {
+        c.watch("_http._tcp.local.", .CacheOnly) ?? return 0
+        sum += c.drain().len()
+    }
+    sum
+}

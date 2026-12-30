@@ -1,43 +1,43 @@
 namespace integration.bg
 
-pub fn main() fails { mdns_sd.Error } {
-    provide { std.tasks.PoolTasks, mdns_sd.Multicast } {
-        let opts = mdns_sd.Options { port: 15362, ipv6: false }
-        mdns_sd.with_daemon(opts) { b => try session(b) }?
+pub fn main() fails { mdns_sd.Error, mdns_sd.ConfigError, mdns_sd.NameError } {
+    provide { std.tasks.PoolTasks, mdns_sd.Live } {
+        let opts = mdns_sd.Options { port: 15362, families: .IPv4 }
+        let s = mdns_sd.Registration.new(
+            service_type: "_bgtest._tcp.local.", instance: "Sample",
+            hostname: "sample.local.", port: 7123,
+            addresses: .Explicit([.V4(std.sys.Ipv4Addr.from_octets([127,0,0,1]))])
+        )?
+        mdns_sd.with_daemon(opts) { b => try session(b, s) }?
     }
 }
 
-priv fn session(b: mdns_sd.Background) fails { mdns_sd.Error } {
-    b.send(.Monitor)?
-    let s = mdns_sd.ServiceInfo.new("_bgtest._tcp.local.", "Sample", "sample.local.", "127.0.0.1", 7123)?
-    b.send(.Browse(s.ty.clone()))?
-    b.send(.Register(s.clone()))?
+priv fn session(b: mdns_sd.Background, s: mdns_sd.Registration) fails { mdns_sd.Error } {
+    b.monitor() catch { err => fail .Channel(err) }
+    b.browse(s.service_type().to_owned()) catch { err => fail .Channel(err) }
+    b.register(s) catch { err => fail .Channel(err) }
     let found = false
     let removed = false
     let start = std.perf.now_ns()
     while !removed && std.perf.now_ns() - start < 5000000000 {
-        if b.recv_timeout(100)? is .Some(n) {
+        if (b.recv_timeout(100) catch { err => fail .Channel(err) }) is .Some(n) {
             if n is .Error(e) { fail e }
-            if n is .Discovery(ev) {
-                if ev.event is .ServiceResolved(info) {
-                    if info.port == 7123 && !found {
-                        found = true
-                        b.send(.Unregister(s.fullname.clone()))?
-                    }
+            if n is .Resolved(_, info) {
+                if info.port == 7123 && !found {
+                    found = true
+                    b.unregister(s.fullname().to_owned()) catch { err => fail .Channel(err) }
                 }
-                if ev.event is .ServiceRemoved(_, name) { removed = found && name == s.fullname }
             }
+            if n is .Removed(_, _, name) { removed = found && name == s.fullname().to_owned() }
         }
     }
-    if !removed { fail mdns_sd.Error.Network }
+    if !removed { fail mdns_sd.Error.Invariant }
     b.shutdown()
     let stopped = false
     loop {
-        let n = b.recv()?
-        if n is .Discovery(ev) {
-            if ev.event is .SearchStopped(_) { stopped = true }
-        }
+        let n = b.recv() catch { err => fail .Channel(err) }
+        if n is .SearchStopped(_) { stopped = true }
         if n is .Shutdown { break }
     }
-    if !stopped { fail mdns_sd.Error.Network }
+    if !stopped { fail mdns_sd.Error.Invariant }
 }

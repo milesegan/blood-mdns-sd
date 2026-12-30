@@ -64,13 +64,13 @@ priv fn destination_ip(control: [u8], darwin: bool, v6: bool) -> Option<std.sys.
 // recvmsg needs stable pointers into nested buffers. Own one zeroed allocation
 // for the iovec, sockaddr_storage, ancillary data and UDP payload. No pointers
 // are retained across calls or taken from movable Blood values.
-priv fn receive_message(fd: i32, owner: u64, v6: bool) -> Option<Incoming> needs { Multicast } fails { Error } {
+priv fn receive_message(fd: i32, owner: u64, v6: bool) -> Option<Incoming> needs { Multicast } fails { NetworkError } {
     let iov_size = std.mem.size_of<IoVector>()
     let name_size = std.mem.size_of<std.os.SockAddrIn>()
     let control_size: u64 = 128
     let capacity: u64 = 9000
     let storage = Multicast.allocate(1, iov_size + name_size + control_size + capacity)
-    if storage == 0 { fail .Network }
+    if storage == 0 { fail NetworkError { operation: .Allocate, code: 0 } }
     defer Multicast.dispose(storage)
     let name = storage + iov_size
     let control = name + name_size
@@ -84,7 +84,7 @@ priv fn receive_message(fd: i32, owner: u64, v6: bool) -> Option<Incoming> needs
     let n = Multicast.recv(fd, mut msg, if DARWIN { 128 } else { 64 }) catch {
         std.os.Errno { code } => {
             if code == std.os.EINTR || code == std.os.EAGAIN { return .None }
-            fail .Network
+            fail NetworkError { operation: .Receive, code: code }
         }
     }
     // Fail closed on MSG_TRUNC, MSG_CTRUNC or an unusable control buffer.

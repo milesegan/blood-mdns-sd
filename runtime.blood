@@ -1,0 +1,55 @@
+namespace mdns_sd
+
+/// Monotonic milliseconds. The daemon uses a separate source for jitter.
+pub shareable service Clock { fn now() -> u64; }
+pub shareable service Jitter { fn sample() -> u64; }
+pub shareable service Interfaces { fn list() -> Vec<Interface> fails { NetworkError }; }
+
+@derive(Copy)
+pub struct SocketPair {
+    pub v4: i32
+    pub v6: i32
+}
+
+/// Handles are nonnegative and local to this layer. A missing family in
+/// SocketPair uses -1. Incoming.link is the index into the receive call's
+/// links slice. The destination must come from the received IP header.
+pub shareable service Transport {
+    fn open(iface: Interface, v6: bool, port: u16, echo: bool) -> i32 fails { NetworkError };
+    fn close(fd: i32);
+    fn set_loop(fd: i32, v6: bool, enabled: bool) fails { NetworkError };
+    fn send(fd: i32, bytes: [u8], endpoint: std.sys.SocketAddr) fails { NetworkError };
+    fn receive(links: [SocketPair], start: u64, timeout: i32) -> Option<Incoming> fails { NetworkError };
+}
+
+pub layer Clock.Live: Clock { fn now() -> u64 { std.perf.now_ns() / 1000000 } }
+pub layer Jitter.Live: Jitter { fn sample() -> u64 { std.perf.now_ns() } }
+pub layer Interfaces.Live: Interfaces needs { Multicast } {
+    fn list() -> Vec<Interface> fails { NetworkError } { live_interfaces()? }
+}
+
+pub layer Transport.Live: Transport needs { Multicast } {
+    fn open(iface: Interface, v6: bool, port: u16, echo: bool) -> i32 fails { NetworkError } {
+        open_socket(iface, v6, port, echo)?
+    }
+    fn close(fd: i32) { let _ = Multicast.close(fd) }
+    fn set_loop(fd: i32, v6: bool, enabled: bool) fails { NetworkError } {
+        if v6 {
+            integer_option(fd, std.os.IPPROTO_IPV6, if DARWIN { 11 } else { 19 }, if enabled { 1 } else { 0 })?
+        } else {
+            socket_option(fd, 0, if DARWIN { 11 } else { 34 }, [if enabled { 1 } else { 0 }])?
+        }
+    }
+    fn send(fd: i32, bytes: [u8], endpoint: std.sys.SocketAddr) fails { NetworkError } {
+        let (addr, n) = std.os.sockaddr_encode(endpoint)
+        let _ = Multicast.send(fd, bytes, 0, addr, n) catch { std.os.Errno { code } => fail NetworkError { operation: .Send, code: code } }
+    }
+    fn receive(links: [SocketPair], start: u64, timeout: i32) -> Option<Incoming> fails { NetworkError } {
+        live_receive(links, start, timeout)?
+    }
+}
+
+pub bundle Runtime = { Clock, Jitter, Interfaces, Transport }
+pub bundle Live = { Multicast, Clock.Live, Jitter.Live, Interfaces.Live, Transport.Live }
+
+pub fn interfaces() -> Vec<Interface> needs { Interfaces } fails { NetworkError } { Interfaces.list()? }

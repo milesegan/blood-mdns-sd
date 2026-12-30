@@ -1,8 +1,8 @@
 namespace integration.conflicts
 
-pub fn main() fails { mdns_sd.Error } {
-    provide { mdns_sd.Multicast } {
-        let opts = mdns_sd.Options { port: 15363, ipv6: false }
+pub fn main() fails { mdns_sd.Error, mdns_sd.ConfigError, mdns_sd.NameError } {
+    provide { mdns_sd.Live } {
+        let opts = mdns_sd.Options { port: 15363, families: .IPv4 }
         let first = mdns_sd.ServiceDaemon.new(opts)?
         defer mdns_sd.ServiceDaemon.shutdown(move first)
         let second = mdns_sd.ServiceDaemon.new(opts)?
@@ -10,10 +10,18 @@ pub fn main() fails { mdns_sd.Error } {
         let browser = mdns_sd.ServiceDaemon.new(opts)?
         defer mdns_sd.ServiceDaemon.shutdown(move browser)
         let ty = "_collision._tcp.local."
-        let s = mdns_sd.ServiceInfo.new(ty, "Test", "box.local.", "127.0.0.1", 8123)?
-        let t = mdns_sd.ServiceInfo.new(ty, "Test", "box.local.", "127.0.0.2", 8123)?
-        let _ = second.monitor()
-        first.register(s, false)?
+        let s = mdns_sd.Registration.new(
+            service_type: ty.clone(), instance: "Test",
+            hostname: "box.local.", port: 8123,
+            addresses: .Explicit([.V4(std.sys.Ipv4Addr.from_octets([127,0,0,1]))]), probe: false
+        )?
+        let t = mdns_sd.Registration.new(
+            service_type: ty.clone(), instance: "Test",
+            hostname: "box.local.", port: 8123,
+            addresses: .Explicit([.V4(std.sys.Ipv4Addr.from_octets([127,0,0,2]))])
+        )?
+        second.monitor()
+        first.register(s)?
         let _ = first.poll(0)?
         second.register(t)?
         browser.browse(ty)?
@@ -23,22 +31,21 @@ pub fn main() fails { mdns_sd.Error } {
         let changes: u64 = 0
         while std.perf.now_ns() - start < 6000000000 {
             let _ = first.poll(5)?
-            let _ = second.poll(5)?
-            for e in second.monitor() {
-                if e is .NameChange(_, _, _) { changes += 1 }
+            for e in second.poll(5)? {
+                if e is .Monitor(change) { if change is .NameChange(_, _, _) { changes += 1 } }
             }
             for e in browser.poll(10)? {
-                if e is .ServiceResolved(info) {
-                    if info.fullname == s.fullname && info.hostname == s.hostname { original = true }
+                if e is .Resolved(_, info) {
+                    if info.fullname == s.fullname().to_owned() && info.hostname == s.hostname().to_owned() { original = true }
                     if info.fullname == "Test (2).$ty" && info.hostname == "box-2.local." && !renamed {
-                        renamed = second.unregister(t.fullname)?
+                        renamed = second.unregister(t.fullname().to_owned())?
                     }
                 }
-                if e is .ServiceRemoved(_, name) {
+                if e is .Removed(_, _, name) {
                     if original && renamed && changes >= 2 && name == "Test (2).$ty" { return }
                 }
             }
         }
-        fail .Network
+        fail mdns_sd.Error.Invariant
     }
 }

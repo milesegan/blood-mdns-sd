@@ -3,17 +3,31 @@ namespace mdns_sd
 pub const META: str = "_services._dns-sd._udp.local."
 
 @derive(Eq, Show, Copy)
+pub enum NameError { InvalidName }
+@derive(Eq, Show, Copy)
+pub enum ConfigError { InvalidProperty, InvalidAddress, InvalidOption }
+@derive(Eq, Show, Copy)
+pub enum PacketError { MalformedPacket, TooLarge, InvalidOwner }
+@derive(Eq, Show, Copy)
+pub enum ChannelError { Closed, Full }
+@derive(Eq, Show, Copy)
+pub enum Operation { Enumerate, Open, Control, Bind, SetOption(i32), Send, Receive, Poll, Allocate }
+@derive(Eq, Show, Copy)
+pub struct NetworkError {
+    pub operation: Operation
+    pub code: i32
+}
+
+/// Asynchronous failures and errors crossing the daemon boundary.
+@derive(Eq, Show, Copy)
 pub enum Error {
-    InvalidName
-    InvalidProperty
-    InvalidTtl
-    InvalidAddress
-    MalformedPacket
-    TooLarge
-    Network
-    InvalidOption
-    Closed
-    Again
+    Name(NameError)
+    Config(ConfigError)
+    Packet(PacketError)
+    Io(NetworkError)
+    Channel(ChannelError)
+    NoInterface
+    Invariant
 }
 
 priv fn same(a: str, b: str) -> bool {
@@ -21,18 +35,24 @@ priv fn same(a: str, b: str) -> bool {
 }
 
 @derive(Eq, Show)
+pub enum TxtValue {
+    Flag
+    Value(Vec<u8>)
+}
+
+@derive(Eq, Show)
 pub struct TxtProperty {
     pub key: str
-    pub value: Option<Vec<u8>> = .None
+    pub value: TxtValue = .Flag
 }
 
 pub fn TxtProperty.text(key: str, value: str) -> TxtProperty {
-    TxtProperty { key: key.clone(), value: .Some(std.bytes.of_str(value)) }
+    TxtProperty { key: key.clone(), value: .Value(std.bytes.of_str(value)) }
 }
 
-pub fn TxtProperty.val_str(p: TxtProperty) -> str {
-    let .Some(v) = p.value else { return "" }
-    std.text.from_utf8(v) ?? ""
+pub fn TxtProperty.as_text(p: TxtProperty) -> Option<str> {
+    let .Value(v) = p.value else { return .None }
+    .Some(std.text.from_utf8(v) ?? return .None)
 }
 
 priv fn valid_key(k: str) -> bool {
@@ -43,16 +63,16 @@ priv fn valid_key(k: str) -> bool {
     !k.is_empty()
 }
 
-pub fn encode_txt(props: [TxtProperty]) -> Vec<u8> fails { Error } {
+pub fn encode_txt(props: [TxtProperty]) -> Vec<u8> fails { ConfigError } {
     let b = std.bytes.Bytes.new()
     for p in props {
         if !valid_key(p.key) { fail .InvalidProperty }
         let n = p.key.len()
-        if p.value is .Some(v) { n += v.len() + 1 }
+        if p.value is .Value(v) { n += v.len() + 1 }
         if n > 255 { fail .InvalidProperty }
         b.push_byte(n.to_u8())
         b.push_str(p.key)
-        if p.value is .Some(v) {
+        if p.value is .Value(v) {
             b.push_byte(61)
             b.push_bytes(v)
         }
@@ -61,7 +81,7 @@ pub fn encode_txt(props: [TxtProperty]) -> Vec<u8> fails { Error } {
     std.bytes.Bytes.into_vec(move b)
 }
 
-pub fn decode_txt(data: [u8]) -> Vec<TxtProperty> fails { Error } {
+pub fn decode_txt(data: [u8]) -> Vec<TxtProperty> fails { PacketError } {
     let props: Vec<TxtProperty> = []
     let i: u64 = 0
     while i < data.len() {
@@ -82,16 +102,51 @@ pub fn decode_txt(data: [u8]) -> Vec<TxtProperty> fails { Error } {
         if j < end {
             let bytes: Vec<u8> = []
             for k in (j + 1)..end { bytes.push(data[k]) }
-            prop.value = .Some(move bytes)
+            prop.value = .Value(move bytes)
         }
         props.push(move prop)
     }
     props
 }
 
+pub type RegistrationTtl = u32 where self >= 10 && self <= 2147483647
+// Arithmetic widens a refinement to its underlying integer in Blood 0.0.26.
+pub fn RegistrationTtl.seconds(ttl: RegistrationTtl) -> u32 { ttl + 0 }
+
+pub type PacketLimit = u64 where self >= 512 && self <= 8952
+pub type ServiceNameLimit = u64 where self <= 30
+priv type LabelLength = u8 where self >= 1 && self <= 63
+priv type ProbeCount = u8 where self >= 1 && self <= 3
+
+@derive(Copy, Eq, Show)
+pub enum Families { IPv4, IPv6, Both }
+
 @derive(Eq, Show)
-pub struct ServiceInfo {
-    pub ty: str
+pub enum Addresses {
+    Auto
+    Explicit(Vec<std.sys.IpAddr>)
+    Combined(Vec<std.sys.IpAddr>)
+}
+
+pub struct RegistrationOptions {
+    pub service_type: str
+    pub instance: str
+    pub hostname: str
+    pub port: u16
+    pub addresses: Addresses = .Auto
+    pub properties: Vec<TxtProperty> = []
+    pub interfaces: Vec<IfKind> = []
+    pub priority: u16 = 0
+    pub weight: u16 = 0
+    pub probe: bool = true
+    pub link_local_only: bool = false
+    pub host_ttl: RegistrationTtl = 120
+    pub other_ttl: RegistrationTtl = 4500
+}
+
+@derive(Eq, Show)
+pub struct ResolvedService {
+    pub service_type: str
     pub subtype: str = ""
     pub live_subtypes: Vec<str> = []
     pub fullname: str
@@ -101,12 +156,27 @@ pub struct ServiceInfo {
     pub properties: Vec<TxtProperty> = []
     pub priority: u16 = 0
     pub weight: u16 = 0
-    pub interfaces: Vec<IfKind> = []
-    pub link_local_only: bool = false
-    pub requires_probe: bool = true
-    pub addr_auto: bool = false
     pub host_ttl: u32 = 120
     pub other_ttl: u32 = 4500
+}
+
+@derive(Eq, Show)
+pub struct Registration {
+    priv ty: str
+    priv subtype: str = ""
+    priv fullname: str
+    priv hostname: str
+    priv port: u16
+    priv addresses: Vec<std.sys.IpAddr> = []
+    priv properties: Vec<TxtProperty> = []
+    priv priority: u16 = 0
+    priv weight: u16 = 0
+    priv interfaces: Vec<IfKind> = []
+    priv link_local_only: bool = false
+    priv requires_probe: bool = true
+    priv addr_auto: bool = false
+    priv host_ttl: RegistrationTtl = 120
+    priv other_ttl: RegistrationTtl = 4500
 }
 
 priv fn local_name(name: str) -> bool {
@@ -131,57 +201,94 @@ priv fn valid_type(ty: str) -> bool {
     letter
 }
 
-priv fn primary_type(ty: str) -> str fails { Error } {
-    let parts = ty.split("._sub.")
-    if parts.len() == 2 && (!parts[0].starts_with("_") || parts[0].contains(".") || parts[0].len() < 2) { fail .InvalidName }
-    let primary = parts[parts.len() - 1]
-    if parts.len() > 2 || !valid_type(primary) { fail .InvalidName }
+// The _sub label is case-insensitive like the rest of a DNS name.
+// Return the offset into the original spelling, preserving the service type.
+priv fn subtype_offset(name: str) -> u64 {
+    for i in 0..name.len() {
+        if name.byte(i) != 46 { continue }
+        if i + 6 <= name.len() && name.is_char_boundary(i + 6) && same(name[i..i + 6], "._sub.") {
+            return i + 6
+        }
+        break
+    }
+    0
+}
+
+priv fn primary_type(ty: str) -> str fails { NameError } {
+    let start = subtype_offset(ty)
+    if start > 0 && (!ty.starts_with("_") || start < 8 || ty.byte(start - 7) == 92) { fail .InvalidName }
+    let primary = ty[start..ty.len()]
+    if !valid_type(primary) { fail .InvalidName }
     primary.clone()
 }
 
-pub fn ServiceInfo.new(ty: str, instance: str, hostname: str, addresses: str, port: u16, properties: [TxtProperty] = []) -> ServiceInfo fails { Error } {
-    let primary = primary_type(ty)?
-    if instance.is_empty() || instance.len() > 63 { fail .InvalidName }
-    let host = if hostname.ends_with(".local.local.") { hostname[0..hostname.len() - 6].clone() } else { hostname.clone() }
-    let check = std.bytes.Bytes.new()
-    write_name(mut check, host)?
-    write_name(mut check, ty)?
+pub struct ServiceType { priv primary: str, priv subtype: str }
+pub struct Hostname { priv name: str }
+pub struct InstanceName { priv escaped: str }
+
+pub fn ServiceType.parse(name: str) -> ServiceType fails { NameError } {
+    let primary = primary_type(name)?
+    let b = std.bytes.Bytes.new()
+    write_name(mut b, name)?
+    let sub = if same(primary, name) { "" } else { name.clone() }
+    ServiceType { primary: move primary, subtype: move sub }
+}
+
+pub fn Hostname.parse(name: str) -> Hostname fails { NameError } {
+    let host = if name.ends_with(".local.local.") { name[0..name.len() - 6].clone() } else { name.clone() }
     if !local_name(host) { fail .InvalidName }
-    let name = instance.replace("\\", "\\\\").replace(".", "\\.")
-    let s = ServiceInfo { ty: primary.clone(), fullname: "$name.$primary", hostname: move host, port: port }
-    if !same(primary, ty) { s.subtype = ty.clone() }
-    if !addresses.is_empty() {
-        for item in addresses.split(",") {
-            let ip = std.sys.IpAddr.parse(item.trim()) ?? fail .InvalidAddress
-            if !s.addresses.contains(ip) { s.addresses.push(ip) }
-        }
+    let b = std.bytes.Bytes.new()
+    write_name(mut b, host)?
+    Hostname { name: move host }
+}
+
+pub fn InstanceName.parse(name: str) -> InstanceName fails { NameError } {
+    if name.is_empty() || name.len() > 63 { fail .InvalidName }
+    InstanceName { escaped: name.replace("\\", "\\\\").replace(".", "\\.") }
+}
+
+pub fn ServiceType.subtype(t: ServiceType) -> view str { t.subtype }
+pub fn ServiceType.primary(t: ServiceType) -> view str { t.primary }
+pub fn Hostname.name(h: Hostname) -> view str { h.name }
+pub fn InstanceName.escaped(n: InstanceName) -> view str { n.escaped }
+
+pub fn Registration.new(move options: RegistrationOptions) -> Registration fails { NameError, ConfigError } {
+    let ty = ServiceType.parse(options.service_type)?
+    let host = Hostname.parse(options.hostname)?
+    let instance = InstanceName.parse(options.instance)?
+    let fullname = "${instance.escaped}.${ty.primary}"
+    let s = Registration {
+        ty: move ty.primary, subtype: move ty.subtype, fullname: move fullname,
+        hostname: move host.name, port: options.port, priority: options.priority, weight: options.weight,
+        host_ttl: options.host_ttl, other_ttl: options.other_ttl, interfaces: move options.interfaces,
+        requires_probe: options.probe, link_local_only: options.link_local_only,
+        properties: decode_txt(encode_txt(options.properties)?) ?? fail .InvalidProperty
     }
-    s.properties = decode_txt(encode_txt(properties)?)?
+    s.addr_auto = !(options.addresses is .Explicit(_))
+    let ips = match move options.addresses { .Auto => [], .Explicit(v) => move v, .Combined(v) => move v }
+    if !s.addr_auto && ips.is_empty() { fail .InvalidAddress }
+    for ip in ips { if !s.addresses.contains(ip) { s.addresses.push(ip) } }
     s
 }
 
-pub fn ServiceInfo.get_property(s: ServiceInfo, key: str) -> Option<TxtProperty> {
-    for p in s.properties {
-        if same(p.key, key) { return .Some(p.clone()) }
-    }
+pub fn Registration.fullname(s: Registration) -> view str { s.fullname }
+pub fn Registration.service_type(s: Registration) -> view str { s.ty }
+pub fn Registration.hostname(s: Registration) -> view str { s.hostname }
+pub fn Registration.port(s: Registration) -> u16 { s.port }
+pub fn Registration.addresses(s: Registration) -> [std.sys.IpAddr] { s.addresses }
+pub fn Registration.set_port(mut s: Registration, port: u16) { s.port = port }
+
+priv fn property_view(props: [TxtProperty], key: str) -> Option<view TxtProperty> {
+    for p in props { if same(p.key, key) { return .Some(p) } }
     .None
 }
 
-pub fn ServiceInfo.set_host_ttl(mut s: ServiceInfo, ttl: u32) fails { Error } {
-    if ttl < 10 || ttl > 2147483647 { fail .InvalidTtl }
-    s.host_ttl = ttl
+pub fn Registration.property(s: Registration, key: str) -> Option<view TxtProperty> {
+    property_view(s.properties, key)
 }
 
-pub fn ServiceInfo.set_other_ttl(mut s: ServiceInfo, ttl: u32) fails { Error } {
-    if ttl < 10 || ttl > 2147483647 { fail .InvalidTtl }
-    s.other_ttl = ttl
-}
-
-test "service" {
-    let s = ServiceInfo.new("_http._tcp.local.", "A.B", "pc.local.", "127.0.0.1,::1", 80, [TxtProperty.text("K", "v")])?
-    assert s.fullname == "A\\.B._http._tcp.local."
-    assert s.addresses.len() == 2
-    assert s.get_property("k") == .Some(TxtProperty.text("K", "v"))
+pub fn ResolvedService.property(s: ResolvedService, key: str) -> Option<view TxtProperty> {
+    property_view(s.properties, key)
 }
 
 pub fn instance_name_unescaped(fullname: str) -> str {
@@ -199,24 +306,10 @@ pub fn instance_name_unescaped(fullname: str) -> str {
     b.to_str() ?? ""
 }
 
-pub fn ServiceInfo.get_property_val_str(s: ServiceInfo, key: str) -> Option<str> {
-    let .Some(p) = s.get_property(key) else { return .None }
-    .Some(p.val_str())
-}
-
-pub fn ServiceInfo.get_addresses_v4(s: ServiceInfo) -> Vec<std.sys.Ipv4Addr> {
+pub fn Registration.get_addresses_v4(s: Registration) -> Vec<std.sys.Ipv4Addr> {
     let ips: Vec<std.sys.Ipv4Addr> = []
     for ip in s.addresses {
         if ip is .V4(v) { ips.push(v) }
     }
     ips
-}
-
-pub fn ServiceInfo.get_property_val(s: ServiceInfo, key: str) -> Option<Option<Vec<u8>>> {
-    let .Some(p) = s.get_property(key) else { return .None }
-    .Some(p.value.clone())
-}
-
-pub fn ServiceInfo.is_valid(s: ServiceInfo) -> bool {
-    !s.ty.is_empty() && !s.fullname.is_empty() && !s.hostname.is_empty() && !s.addresses.is_empty()
 }

@@ -1,12 +1,12 @@
 namespace mdns_sd
 
-priv fn probe_packet(info: ServiceInfo, ann: Packet) -> Packet {
+priv fn probe_packet(info: Registration, ann: Packet) -> Packet {
     let q = Packet { questions: [
         Question { name: info.fullname.clone(), kind: ANY, unicast: true },
         Question { name: info.hostname.clone(), kind: ANY, unicast: true }
     ] }
     for r in ann.answers {
-        if r.kind == PTR { continue }
+        if r.kind() == PTR { continue }
         let copy = r.clone()
         copy.flush = false
         q.authorities.push(move copy)
@@ -14,35 +14,43 @@ priv fn probe_packet(info: ServiceInfo, ann: Packet) -> Packet {
     q
 }
 
-priv fn publish(mut st: State, i: u64, j: u64, now: u64) needs { Multicast } fails { Error } {
-    let item = st.links[i].services[j].clone()
-    let before = st.metrics.sent
+priv fn publish(mut st: State, i: u64, j: u64, now: u64) needs { Runtime } fails { Error }
+    requires i < st.links.len() && j < st.links[i].services.len()
+{
+    let item = st.links[i].services[j]
+    let complete = false
     for v6 in [false, true] {
         if !selected(item.info, st.links[i], v6) { continue }
-        let info = shared_host(st.links[i], item.info, v6, item.probes > 0)
+        let info = shared_host(st.links[i], item.info, v6, item.phase is .Probing(_))
         let ann = info.announcement()?
-        let p = if item.probes > 0 { probe_packet(info, ann) } else { ann.clone() }
+        let p = if item.phase is .Probing(_) { probe_packet(info, ann) } else { move ann }
+        // Count a publication only when at least one selected family sent
+        // every fragment. A failed family must not stall a working one.
+        let before = st.metrics.sent
+        let errors = st.metrics.send_errors
         send_packet(st.links[i], st.options.port, p, Destination { ipv4: !v6, ipv6: v6 }, mut st.metrics)?
+        if st.metrics.sent > before && st.metrics.send_errors == errors { complete = true }
     }
-    if before == st.metrics.sent {
+    if !complete {
         st.links[i].services[j].next = now + 1000
-        report(mut st, .Error(.Network))
+        if st.metrics.last_send_error is .Some(err) { report(mut st, .Error(.Io(err))) }
         return
     }
     let info = item.info
-    if item.probes > 0 {
+    if item.phase is .Probing(n) {
         st.metrics.probes += 1
-        st.links[i].services[j].probes -= 1
+        st.links[i].services[j].phase = if n == 1 { .Ready } else { .Probing(ProbeCount(n - 1)) }
         st.links[i].services[j].next = now + 250
     } else {
         st.metrics.announcements += 1
         let ttl = if info.host_ttl < info.other_ttl { info.host_ttl } else { info.other_ttl }
-        let delay: u64 = if item.repeat { 1000 } else { ttl.to_u64() * 800 }
-        st.links[i].services[j].repeat = false
-        st.links[i].services[j].announced = true
+        let first = item.phase == .Ready || item.phase == .Updating
+        let delay: u64 = if first { 1000 } else { ttl.to_u64() * 800 }
+        let name = info.fullname.clone()
+        st.links[i].services[j].phase = if first { .Repeating } else { .Established }
         st.links[i].services[j].next = now + delay
         let index = st.links[i].iface.index
-        report(mut st, .Announce(info.fullname.clone(), index))
+        report(mut st, .Announce(move name, index))
     }
 }
 
@@ -54,31 +62,31 @@ priv fn unicast_reply(route: Route, legacy: bool, question: Question) -> bool {
     }
 }
 
-priv fn respond(mut st: State, i: u64, query: Packet, peer: std.sys.SocketAddr, route: Route) needs { Multicast } fails { Error } {
+priv fn respond(mut st: State, i: u64, query: Packet, peer: std.sys.SocketAddr, route: Route) needs { Runtime } fails { Error } {
     let legacy = route != .MulticastOnly && peer.port() != st.options.port
     let v6 = is_v6(peer.ip())
     let index = st.links[i].iface.index
     for unicast in [false, true] {
-        let q = query.clone()
-        q.questions.clear()
+        let q = Packet { id: query.id }
         for question in query.questions {
             if unicast_reply(route, legacy, question) == unicast { q.questions.push(question.clone()) }
         }
         if q.questions.is_empty() { continue }
+        q.answers = query.answers.clone()
         let packet = Packet { response: true }
         if legacy { packet.id = query.id; packet.questions = query.questions.clone() }
         for item in st.links[i].services {
-            if !item.announced || !selected(item.info, st.links[i], v6) { continue }
+            if !active(item) || !selected(item.info, st.links[i], v6) { continue }
             let p = response(shared_host(st.links[i], item.info, v6, false), q, legacy)?
-            for r in p.answers { if !packet.answers.contains(r) { packet.answers.push(r.clone()) } }
-            for r in p.additional { if !packet.additional.contains(r) { packet.additional.push(r.clone()) } }
+            for r in move p.answers { if !packet.answers.contains(r) { packet.answers.push(move r) } }
+            for r in move p.additional { if !packet.additional.contains(r) { packet.additional.push(move r) } }
         }
         if packet.answers.is_empty() { continue }
         let j = packet.additional.len()
         while j > 0 {
             j -= 1
             if packet.answers.contains(packet.additional[j]) {
-                let _ = packet.additional.remove(j) ?? fail .Network
+                let _ = packet.additional.remove(j) ?? fail .Invariant
             }
         }
         if !unicast {
@@ -90,10 +98,18 @@ priv fn respond(mut st: State, i: u64, query: Packet, peer: std.sys.SocketAddr, 
             if packet.answers.is_empty() { continue }
             rate_limit(mut st.links[i].recent, mut packet.additional, v6, now, window)
         }
-        if legacy { packet = legacy_reply(packet)? }
+        if legacy { packet = legacy_reply(packet) catch { err => fail .Packet(err) } }
         let dst = Destination { ipv4: !v6, ipv6: v6 }
         if unicast { dst.peer = .Some(peer) }
+        let errors = st.metrics.send_errors
+        let sent = st.metrics.sent
         send_packet(st.links[i], st.options.port, packet, dst, mut st.metrics)?
+        if errors != st.metrics.send_errors || sent == st.metrics.sent { continue }
+        if !unicast {
+            let now = now_ms()
+            remember(mut st.links[i].recent, packet.answers, v6, now)
+            remember(mut st.links[i].recent, packet.additional, v6, now)
+        }
         st.metrics.responses += 1
         report(mut st, .Respond(q.questions[0].name.clone(), index))
     }
@@ -103,27 +119,33 @@ priv fn interested(cache: Cache, packet: Packet) -> bool {
     // A reply with no PTR may be the next fragment of an earlier answer.
     let ptr = false
     for r in packet.answers {
-        if r.kind == PTR {
+        if r.kind() == PTR {
             ptr = true
-            let parts = r.name.split("._sub.")
+            let start = subtype_offset(r.name)
             for w in cache.watches {
-                if same(w.name, r.name) || same(w.name, parts[parts.len() - 1]) { return true }
+                if same(w.name, r.name) || same(w.name, r.name[start..r.name.len()]) { return true }
             }
-        } else if r.kind == A || r.kind == AAAA {
+        } else if r.kind() == A || r.kind() == AAAA {
+            for w in cache.watches { if w.host && same(w.name, r.name) { return true } }
+        }
+    }
+    // A PTR response normally carries its host addresses in additionals.
+    // A hostname resolver can be interested even without a service browse.
+    for r in packet.additional {
+        if r.data is .Address(_) {
             for w in cache.watches { if w.host && same(w.name, r.name) { return true } }
         }
     }
     !ptr
 }
 
-priv fn receive(mut st: State, msg: Incoming, now: u64) needs { Multicast } fails { Error } {
+priv fn receive(mut st: State, msg: Incoming, now: u64) needs { Runtime } fails { Error } {
     let i = msg.link
     st.metrics.received += 1
     if msg.peer.port() == 0 { return }
     let .Some(route) = receive_route(st.links[i].iface, msg.peer.ip(), msg.destination) else { return }
     let p = Packet.decode(msg.data) catch {
-        Error.MalformedPacket => { st.metrics.malformed += 1; return }
-        _ => ?
+        PacketError.MalformedPacket | PacketError.InvalidOwner | PacketError.TooLarge => { st.metrics.malformed += 1; return }
     }
     if p.response {
         if msg.peer.port() != st.options.port { return }
@@ -147,7 +169,7 @@ priv fn receive(mut st: State, msg: Incoming, now: u64) needs { Multicast } fail
         }
     } else if p.truncated || (route != .Direct && msg.peer.port() == st.options.port && shared_question(st.links[i], p)) {
         if st.links[i].pending.len() < 32 {
-            let delay: u64 = if p.truncated { 450 } else { 10 + std.perf.now_ns() % 40 }
+            let delay: u64 = if p.truncated { 450 } else { 10 + Jitter.sample() % 40 }
             st.links[i].pending.push(Pending { route: route, packet: move p, peer: msg.peer, due: now + delay })
         }
     } else {
@@ -155,14 +177,15 @@ priv fn receive(mut st: State, msg: Incoming, now: u64) needs { Multicast } fail
     }
 }
 
-priv fn tick(mut st: State, now: u64) needs { Multicast } fails { Error } {
+priv fn tick(mut st: State, now: u64) needs { Runtime } fails { Error } {
     if now >= st.next_check { rescan(mut st, false)? }
     let n = st.searches.len()
     while n > 0 {
         n -= 1
-        if st.searches[n].deadline <= now {
+        let .Some(deadline) = st.searches[n].deadline else { continue }
+        if deadline <= now {
             let name = st.searches[n].name.clone()
-            st.events.push(ScopedEvent { index: 0, event: .SearchTimeout(name.clone()) })
+            st.events.push(.SearchTimeout(name.clone()))
             stop_search(mut st, name)
         }
     }
@@ -180,30 +203,30 @@ priv fn tick(mut st: State, now: u64) needs { Multicast } fails { Error } {
         while w > 0 {
             w -= 1
             if st.links[i].withdrawals[w].due > now { continue }
-            let task = st.links[i].withdrawals.remove(w) ?? fail .Network
+            let task = st.links[i].withdrawals.remove(w) ?? fail .Invariant
             goodbye(st.links[i], task.item, st.options.port, mut st.metrics)?
         }
         let k = st.links[i].pending.len()
         while k > 0 {
             k -= 1
             if st.links[i].pending[k].due > now { continue }
-            let pending = st.links[i].pending.remove(k) ?? fail .Network
+            let pending = st.links[i].pending.remove(k) ?? fail .Invariant
             respond(mut st, i, pending.packet, pending.peer, pending.route)?
         }
         collect_events(mut st, i)
     }
 }
 
-priv fn wait_ms(st: State, timeout: u32, now: u64) -> i32 {
+priv fn wait_ms(st: State, timeout: u32, now: u64) -> i32 ensures { result => result >= 0 } {
     if !st.events.is_empty() { return 0 }
     let due = now + timeout.to_u64()
     if st.next_check < due { due = st.next_check }
-    for w in st.searches { if w.deadline < due { due = w.deadline } }
+    for w in st.searches { if w.deadline is .Some(deadline) { if deadline < due { due = deadline } } }
     for link in st.links {
         for s in link.services { if s.next < due { due = s.next } }
         for w in link.withdrawals { if w.due < due { due = w.due } }
         for q in link.pending { if q.due < due { due = q.due } }
-        for w in link.cache.watches { if w.live && w.next < due { due = w.next } }
+        for w in link.cache.watches { if w.next < due { due = w.next } }
         for e in link.cache.entries {
             if e.expires < due { due = e.expires }
             if e.refresh_at > now && e.refresh_at < due { due = e.refresh_at }
@@ -215,20 +238,17 @@ priv fn wait_ms(st: State, timeout: u32, now: u64) -> i32 {
 }
 
 /// The index identifies the receiving link, including the zone for fe80::/10.
-/// Global events such as SearchStarted use index zero.
-pub fn ServiceDaemon.poll_scoped(mut d: ServiceDaemon, timeout_ms: u32) -> Vec<ScopedEvent> needs { Multicast } fails { Error } {
+/// Search lifecycle events span all links and carry no interface index.
+pub fn ServiceDaemon.poll(mut d: ServiceDaemon, timeout_ms: u32) -> Vec<Event> needs { Runtime } fails { Error } {
     tick(mut d.state, now_ms())?
     let delay = wait_ms(d.state, timeout_ms, now_ms())
-    if read_one(d.state.links, d.state.cursor, delay)? is .Some(msg) {
+    let sockets = [SocketPair { v4: descriptor(link.v4), v6: descriptor(link.v6) } for link in d.state.links]
+    let received = Transport.receive(sockets, d.state.cursor, delay) catch { err => fail .Io(err) }
+    if received is .Some(msg) {
+        if msg.link >= d.state.links.len() { fail .Invariant }
         d.state.cursor += 1
         receive(mut d.state, msg, now_ms())?
         tick(mut d.state, now_ms())?
     } else if delay > 0 { tick(mut d.state, now_ms())? }
     std.mem.replace(mut d.state.events, [])
-}
-
-pub fn ServiceDaemon.poll(mut d: ServiceDaemon, timeout_ms: u32) -> Vec<ServiceEvent> needs { Multicast } fails { Error } {
-    let out: Vec<ServiceEvent> = []
-    for e in d.poll_scoped(timeout_ms)? { out.push(e.event.clone()) }
-    out
 }

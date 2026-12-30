@@ -1,0 +1,247 @@
+namespace mdns_sd
+
+// Test-only layer shared by the clock, interface enumerator and UDP transport.
+// All state belongs to this provide block. No sleeps, host sockets or global state.
+priv struct Simulation {
+    now: u64 = 0
+    online: bool = true
+    fail_open: bool = false
+    fail_send: bool = false
+    opens: u64 = 0
+    closes: u64 = 0
+    sent: Vec<Vec<u8>> = []
+}
+
+priv shareable service Lab {
+    fn advance(ms: u64);
+    fn now() -> u64;
+    fn configure(online: bool, fail_open: bool, fail_send: bool);
+    fn online() -> bool;
+    fn open() -> i32 fails { NetworkError };
+    fn close();
+    fn counts() -> (u64, u64);
+    fn send(bytes: [u8]) fails { NetworkError };
+    fn take() -> Option<Vec<u8>>;
+}
+
+priv layer Lab.Memory: Lab {
+    let state: std.sync.Mutex<Simulation> = std.sync.Mutex.new(Simulation {})
+    fn advance(ms: u64) { state.with { mut s => s.now += ms } }
+    fn now() -> u64 { state.with { mut s => s.now } }
+    fn configure(online: bool, fail_open: bool, fail_send: bool) {
+        state.with { mut s => s.online = online; s.fail_open = fail_open; s.fail_send = fail_send }
+    }
+    fn online() -> bool { state.with { mut s => s.online } }
+    fn open() -> i32 fails { NetworkError } {
+        let fd = state.with { mut s =>
+            if s.fail_open { return -1 }
+            s.opens += 1
+            s.opens.to_i32()
+        }
+        if fd < 0 { fail NetworkError { operation: .Open, code: 13 } }
+        fd
+    }
+    fn close() { state.with { mut s => s.closes += 1 } }
+    fn counts() -> (u64, u64) { state.with { mut s => (s.opens, s.closes) } }
+    fn send(bytes: [u8]) fails { NetworkError } {
+        let ok = state.with { mut s =>
+            if s.fail_send { return false }
+            s.sent.push(bytes.to_vec())
+            true
+        }
+        if !ok { fail NetworkError { operation: .Send, code: 50 } }
+    }
+    fn take() -> Option<Vec<u8>> {
+        state.with { mut s =>
+            let bytes = s.sent.remove(0) ?? return .None
+            .Some(move bytes)
+        }
+    }
+}
+
+priv layer Clock.Manual: Clock needs { Lab } { fn now() -> u64 { Lab.now() } }
+priv layer Jitter.Fixed: Jitter { fn sample() -> u64 { 0 } }
+priv layer Interfaces.Fixed: Interfaces needs { Lab } {
+    fn list() -> Vec<Interface> {
+        if !Lab.online() { return [] }
+        [Interface { index: 7, name: "test", masks: [[255,255,255,0]],
+            addresses: [.V4(std.sys.Ipv4Addr.from_octets([192,0,2,1]))] }]
+    }
+}
+priv layer Transport.Simulated: Transport needs { Lab } {
+    fn open(iface: Interface, v6: bool, port: u16, echo: bool) -> i32 fails { NetworkError } { Lab.open()? }
+    fn close(fd: i32) { Lab.close() }
+    fn set_loop(fd: i32, v6: bool, enabled: bool) {}
+    fn send(fd: i32, bytes: [u8], endpoint: std.sys.SocketAddr) fails { NetworkError } { Lab.send(bytes)? }
+    fn receive(links: [SocketPair], start: u64, timeout: i32) -> Option<Incoming> {
+        if !links.is_empty() {
+            if Lab.take() is .Some(bytes) {
+                let peer = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192,0,2,1]), 5353)
+                return .Some(Incoming { link: 0, peer: peer, destination: group(false, 5353, 7).ip(), data: bytes.clone() })
+            }
+        }
+        Lab.advance(timeout.to_u64())
+        .None
+    }
+}
+
+priv bundle Simulated = { Lab.Memory, Clock.Manual, Jitter.Fixed, Interfaces.Fixed, Transport.Simulated }
+
+test "virtual clock drives probing, loopback discovery and interface retirement" {
+    provide { Simulated } {
+        let d = ServiceDaemon.new(Options { ip_check_interval: .Every(1) })?
+        errdefer ServiceDaemon.shutdown(move d)
+        let s = sample()?
+        d.register(s)?
+        d.browse(s.ty)?
+        let resolved = false
+        for _ in 0..16 {
+            for e in d.poll(250)? {
+                if e is .Resolved(zone, info) { resolved = zone == 7 && info.port == 80 }
+            }
+            if resolved { break }
+        }
+        assert resolved && d.get_metrics().probes == 3
+        Lab.configure(false, false, false)
+        Lab.advance(1000)
+        let _ = d.poll(0)?
+        assert d.status().is_empty() && Lab.counts() == (1, 1)
+        Lab.configure(true, false, false)
+        Lab.advance(1000)
+        let _ = d.poll(0)?
+        assert d.status().len() == 1
+        ServiceDaemon.shutdown(move d)
+        assert Lab.counts() == (2, 2)
+    }
+}
+
+test "failed send retries without advancing the publication" {
+    provide { Simulated } {
+        Lab.configure(true, false, true)
+        let d = ServiceDaemon.new()?
+        defer ServiceDaemon.shutdown(move d)
+        d.register(sample()?)?
+        let _ = d.poll(0)?
+        assert d.get_metrics().probes == 0
+        assert d.get_metrics().last_send_error == .Some(NetworkError { operation: .Send, code: 50 })
+        Lab.configure(true, false, false)
+        Lab.advance(1000)
+        let _ = d.poll(0)?
+        assert d.get_metrics().probes == 1
+    }
+}
+
+test "socket open errors preserve operation and errno" {
+    provide { Simulated } {
+        Lab.configure(true, true, false)
+        let d = ServiceDaemon.new() catch {
+            Error.Io(e) => { assert e.operation == .Open && e.code == 13; return }
+            _ => ?
+        }
+        ServiceDaemon.shutdown(move d)
+        assert false
+    }
+}
+
+test "virtual timeout and monitoring share the polling stream" {
+    provide { Simulated } {
+        let d = ServiceDaemon.new(Options { ip_check_interval: .Disabled })?
+        defer ServiceDaemon.shutdown(move d)
+        d.monitor()
+        d.resolve_hostname("unknown.local.", .After(40))?
+        assert d.poll(0)? == [Event.SearchStarted("unknown.local.")]
+        let _ = d.poll(10)?
+        let _ = d.poll(0)?
+        Lab.advance(30)
+        let expired = d.poll(0)?
+        assert expired.contains(.SearchTimeout("unknown.local."))
+        assert expired.contains(.SearchStopped("unknown.local."))
+        d.set_ip_check_interval(.Every(1))
+        Lab.configure(false, false, false)
+        Lab.advance(1000)
+        let events = d.poll(0)?
+        assert events.contains(.Monitor(.IpDel(std.sys.IpAddr.parse("192.0.2.1")?, 7)))
+    }
+}
+
+test "lost first announcement is repeated before TTL refresh" {
+    provide { Simulated } {
+        let d = ServiceDaemon.new()?
+        defer ServiceDaemon.shutdown(move d)
+        let s = Registration.new(service_type: "_http._tcp.local.", instance: "Site", hostname: "pc.local.", port: 80, probe: false)?
+        d.register(s)?
+        tick(mut d.state, 0)?
+        assert Lab.take().is_some()
+        assert d.get_metrics().announcements == 1
+        let _ = d.poll(999)?
+        assert d.get_metrics().announcements == 1
+        let _ = d.poll(1)?
+        assert d.get_metrics().announcements == 2
+        assert d.state.links[0].services[0].phase == .Established
+    }
+}
+
+test "a failed multicast reply does not suppress a retry" {
+    provide { Simulated } {
+        let d = ServiceDaemon.new()?
+        defer ServiceDaemon.shutdown(move d)
+        let s = Registration.new(service_type: "_http._tcp.local.", instance: "Desk", hostname: "pc.local.", port: 80, probe: false)?
+        d.register(s)?
+        let _ = d.poll(0)?
+        let q = Packet { questions: [Question { name: "pc.local.", kind: A }] }
+        let peer = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("192.0.2.2")?, 5353)
+        Lab.configure(true, false, true)
+        respond(mut d.state, 0, q, peer, .Group)?
+        Lab.configure(true, false, false)
+        respond(mut d.state, 0, q, peer, .Group)?
+        assert Lab.take().is_some()
+        assert d.get_metrics().responses == 1 && d.get_metrics().suppressed == 0
+    }
+}
+
+test "a repeat announcement preserves the last defense window" {
+    provide { Simulated } {
+        let d = ServiceDaemon.new()?
+        defer ServiceDaemon.shutdown(move d)
+        let s = Registration.new(service_type: "_http._tcp.local.", instance: "Desk", hostname: "pc.local.", port: 80, probe: false)?
+        d.register(s)?
+        let _ = d.poll(0)?
+        let original = s.fullname.clone()
+        s.set_port(90)
+        let remote = s.announcement()?
+        conflict(mut d.state, 0, remote, 900, false)?
+        tick(mut d.state, 1000)?
+        conflict(mut d.state, 0, remote, 1100, false)?
+        assert d.state.links[0].services[0].info.fullname != original
+    }
+}
+
+priv layer Transport.DropFirst: Transport needs { Transport } {
+    let dropped: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn send(fd: i32, bytes: [u8], endpoint: std.sys.SocketAddr) fails { NetworkError } {
+        if !dropped.load(.Relaxed) {
+            dropped.store(true, .Relaxed)
+            fail NetworkError { operation: .Send, code: 50 }
+        }
+        Transport.send(fd, bytes, endpoint)?
+    }
+    ..
+}
+
+test "a partial probe cannot count as one complete probe" {
+    provide { Simulated, Transport.DropFirst } {
+        let d = ServiceDaemon.new()?
+        defer ServiceDaemon.shutdown(move d)
+        d.set_max_packet_size(.All, 512)
+        let s = sample()?
+        for i in 0..4 {
+            s.properties.push(TxtProperty { key: "large$i", value: .Value(Vec.filled<u8>(200, 7)) })
+        }
+        d.register(s)?
+        tick(mut d.state, 0)?
+        assert d.get_metrics().send_errors == 1 && d.get_metrics().sent > 0
+        assert d.get_metrics().probes == 0
+        tick(mut d.state, 1000)?
+        assert d.get_metrics().probes == 1
+    }
+}

@@ -35,9 +35,9 @@ priv fn matches(kind: IfKind, iface: Interface, v6: bool) -> bool {
 }
 
 priv fn enabled(st: State, iface: Interface, v6: bool) -> bool {
-    if st.options.interface_index != 0 && st.options.interface_index != iface.index { return false }
+    if st.options.interface_index is .Some(index) { if index != iface.index { return false } }
     if !st.options.apple_p2p && (iface.name.starts_with("awdl") || iface.name.starts_with("llw")) { return false }
-    let on = if v6 { st.options.ipv6 } else { st.options.ipv4 }
+    let on = if v6 { st.options.families != .IPv4 } else { st.options.families != .IPv6 }
     for rule in st.rules {
         if matches(rule.kind, iface, v6) { on = rule.on }
     }
@@ -46,56 +46,77 @@ priv fn enabled(st: State, iface: Interface, v6: bool) -> bool {
     false
 }
 
-priv fn ip_bytes(ip: std.sys.IpAddr) -> Vec<u8> {
-    let out: Vec<u8> = []
+priv fn link_local(ip: std.sys.IpAddr) -> bool {
     match ip {
-        .V4(v) => { for c in v.octets() { out.push(c) } }
-        .V6(v) => { for c in v.octets() { out.push(c) } }
+        .V4(v) => (v.bits() >> 16) == 43518
+        .V6(v) => {
+            let b = v.octets()
+            b[0] == 254 && (b[1] & 192) == 128
+        }
     }
-    out
 }
 
-priv fn link_local(ip: std.sys.IpAddr) -> bool {
-    let bytes = ip_bytes(ip)
-    if is_v6(ip) { return bytes[0] == 254 && (bytes[1] & 192) == 128 }
-    bytes[0] == 169 && bytes[1] == 254
+priv fn prefix_matches(local: [u8], remote: [u8], mask: [u8]) -> bool {
+    if local.len() != mask.len() || remote.len() != mask.len() { return false }
+    for j in 0..mask.len() {
+        if (local[j] & mask[j]) != (remote[j] & mask[j]) { return false }
+    }
+    true
 }
 
 priv fn on_link(iface: Interface, ip: std.sys.IpAddr) -> bool {
     if iface.addresses.contains(ip) { return true }
-    if iface.loopback && !is_v6(ip) { return ip_bytes(ip)[0] == 127 }
-    let data = ip_bytes(ip)
+    if ip is .V4(v) { if iface.loopback { return v.octets()[0] == 127 } }
     for i in 0..iface.masks.len() {
+        if i >= iface.addresses.len() { break }
         let mask = iface.masks[i]
-        if mask.len() != data.len() { continue }
-        let local = ip_bytes(iface.addresses[i])
-        let ok = for j in 0..mask.len() {
-            if (local[j] & mask[j]) != (data[j] & mask[j]) { break false }
-        } else { true }
-        if ok { return true }
+        match ip {
+            .V4(v) => {
+                let .V4(local) = iface.addresses[i] else { continue }
+                if prefix_matches(local.octets(), v.octets(), mask) { return true }
+            }
+            .V6(v) => {
+                let .V6(local) = iface.addresses[i] else { continue }
+                if prefix_matches(local.octets(), v.octets(), mask) { return true }
+            }
+        }
     }
     false
 }
 
-priv fn selected(s: ServiceInfo, link: Link, v6: bool) -> bool {
-    if (v6 && link.v6 < 0) || (!v6 && link.v4 < 0) { return false }
+priv fn selected(s: Registration, link: Link, v6: bool) -> bool {
+    if (v6 && link.v6.is_none()) || (!v6 && link.v4.is_none()) { return false }
     if s.interfaces.is_empty() { return true }
     for rule in s.interfaces { if matches(rule, link.iface, v6) { return true } }
     false
 }
 
-priv fn localize(info: ServiceInfo, link: Link) -> ServiceInfo {
+priv fn eligible_families(info: Registration, v4: bool, v6: bool) -> bool {
+    for ip in info.addresses {
+        if is_v6(ip) { if !v6 { return false } }
+        else if !v4 { return false }
+    }
+    true
+}
+
+priv fn localize(info: Registration, link: Link) -> Registration {
+    local_addresses(info, link.iface, selected(info, link, false), selected(info, link, true))
+}
+
+priv fn local_addresses(info: Registration, iface: Interface, v4: bool, v6: bool) -> Registration
+    ensures { result => eligible_families(result, v4, v6) }
+{
     let s = info.clone()
     s.addresses.clear()
-    if info.addresses.is_empty() || info.addr_auto {
-        for ip in link.iface.addresses {
-            if selected(info, link, is_v6(ip)) && (!info.link_local_only || link_local(ip)) {
+    if info.addr_auto {
+        for ip in iface.addresses {
+            if (if is_v6(ip) { v6 } else { v4 }) && (!info.link_local_only || link_local(ip)) {
                 s.addresses.push(ip)
             }
         }
     }
     for ip in info.addresses {
-        if selected(info, link, is_v6(ip)) && on_link(link.iface, ip) && !s.addresses.contains(ip) &&
+        if (if is_v6(ip) { v6 } else { v4 }) && on_link(iface, ip) && !s.addresses.contains(ip) &&
             (!info.link_local_only || link_local(ip)) { s.addresses.push(ip) }
     }
     s
@@ -110,10 +131,10 @@ priv struct Destination {
 
 // A hostname owns one address RRset per link. Include its other publishers
 // so cache flushes and conflict detection see the complete set.
-priv fn shared_host(link: Link, info: ServiceInfo, v6: bool, probing: bool) -> ServiceInfo {
+priv fn shared_host(link: Link, info: Registration, v6: bool, probing: bool) -> Registration {
     let result = info.clone()
     for other in link.services {
-        if (!probing && !other.announced) || !selected(other.info, link, v6) ||
+        if (!probing && !active(other)) || !selected(other.info, link, v6) ||
            !same(other.info.hostname, info.hostname) { continue }
         for ip in other.info.addresses {
             if !result.addresses.contains(ip) { result.addresses.push(ip) }
@@ -122,21 +143,25 @@ priv fn shared_host(link: Link, info: ServiceInfo, v6: bool, probing: bool) -> S
     result
 }
 
-priv fn send_packet(link: Link, port: u16, packet: Packet, dst: Destination, mut metrics: Metrics) needs { Multicast } fails { Error } {
+priv fn send_packet(link: Link, port: u16, packet: Packet, dst: Destination, mut metrics: Metrics) needs { Runtime } fails { Error } {
     for v6 in [false, true] {
-        let fd = if v6 { link.v6 } else { link.v4 }
+        let fd = if v6 { descriptor(link.v6) } else { descriptor(link.v4) }
         if fd < 0 || (v6 && !dst.ipv6) || (!v6 && !dst.ipv4) { continue }
         let endpoint = group(v6, port, link.iface.index)
         if dst.peer is .Some(addr) {
             if is_v6(addr.ip()) != v6 { continue }
             endpoint = addr
         }
-        let (addr, n) = std.os.sockaddr_encode(endpoint)
         let limit = if v6 { link.max_v6 } else { link.max_v4 }
-        for bytes in split_packet(packet, limit, if v6 { 8952 } else { 8972 })? {
-            if Multicast.send(fd, bytes, 0, addr, n) < 0 {
-                metrics.send_errors += 1
-            } else { metrics.sent += 1 }
+        for bytes in split_packet(packet, limit + 0, if v6 { 8952 } else { 8972 }) catch { err => fail .Packet(err) } {
+            Transport.send(fd, bytes, endpoint) catch {
+                err => {
+                    metrics.send_errors += 1
+                    metrics.last_send_error = .Some(err)
+                    continue
+                }
+            }
+            metrics.sent += 1
         }
     }
 }
@@ -163,16 +188,16 @@ priv fn receive_route(iface: Interface, source: std.sys.IpAddr, dst: std.sys.IpA
     .None
 }
 
-priv struct Incoming {
-    link: u64
-    peer: std.sys.SocketAddr
-    destination: std.sys.IpAddr
-    data: Vec<u8>
+pub struct Incoming {
+    pub link: u64
+    pub peer: std.sys.SocketAddr
+    pub destination: std.sys.IpAddr
+    pub data: Vec<u8>
 }
 
 // Each pollfd occupies one 64-bit word on both supported ABIs. Rotate the
 // starting descriptor once so busy interfaces cannot indefinitely delay other links.
-priv fn read_one(links: [Link], start: u64, timeout: i32) -> Option<Incoming> needs { Multicast } fails { Error } {
+priv fn live_receive(links: [SocketPair], start: u64, timeout: i32) -> Option<Incoming> needs { Multicast } fails { NetworkError } {
     let items: Vec<u64> = []
     let owners: Vec<u64> = []
     for i in 0..links.len() {
@@ -187,7 +212,7 @@ priv fn read_one(links: [Link], start: u64, timeout: i32) -> Option<Incoming> ne
     let ready = Multicast.wait(mut items.slice_mut(0, count), std.ffi.CNfds.from_u64(count), timeout) catch {
         std.os.Errno { code } => {
             if code == std.os.EINTR { return .None }
-            fail .Network
+            fail NetworkError { operation: .Poll, code: code }
         }
     }
     if ready == 0 { return .None }
@@ -198,5 +223,5 @@ priv fn read_one(links: [Link], start: u64, timeout: i32) -> Option<Incoming> ne
         let owner = owners[i]
         return receive_message(fd, owner, fd == links[owner].v6)?
     }
-    fail .Network
+    fail NetworkError { operation: .Poll, code: 0 }
 }

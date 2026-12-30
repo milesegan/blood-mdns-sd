@@ -11,11 +11,11 @@ test "packet info uses the IPv4 header destination on both ABIs" {
         3,0,0,0, 192,0,2,10, 224,0,0,251, 0,0,0,0
     ]
     let dst = std.sys.IpAddr.parse("224.0.0.251")?
-    assert destination_ip(darwin, true, false) == .Some(dst)
-    assert destination_ip(linux, false, false) == .Some(dst)
-    assert destination_ip(linux, false, true) == .None
-    for i in 0..28 { assert destination_ip(linux[0..i], false, false) == .None }
-    for i in 0..24 { assert destination_ip(darwin[0..i], true, false) == .None }
+    assert budget_destination(darwin, true, false) == .Some(dst)
+    assert budget_destination(linux, false, false) == .Some(dst)
+    assert budget_destination(linux, false, true) == .None
+    for i in 0..28 { assert budget_destination(linux[0..i], false, false) == .None }
+    for i in 0..24 { assert budget_destination(darwin[0..i], true, false) == .None }
 }
 
 test "IPv6 packet info follows aligned unrelated control messages" {
@@ -30,22 +30,24 @@ test "IPv6 packet info follows aligned unrelated control messages" {
         255,2,0,0,0,0,0,0,0,0,0,0,0,0,0,251, 7,0,0,0
     ]
     let dst = std.sys.IpAddr.parse("ff02::fb")?
-    assert destination_ip(darwin, true, true) == .Some(dst)
-    assert destination_ip(linux, false, true) == .Some(dst)
-    assert destination_ip(linux, false, false) == .None
-    for i in 0..linux.len() { assert destination_ip(linux[0..i], false, true) == .None }
-    for i in 0..darwin.len() { assert destination_ip(darwin[0..i], true, true) == .None }
+    assert budget_destination(darwin, true, true) == .Some(dst)
+    assert budget_destination(linux, false, true) == .Some(dst)
+    assert budget_destination(linux, false, false) == .None
+    for i in 0..linux.len() { assert budget_destination(linux[0..i], false, true) == .None }
+    for i in 0..darwin.len() { assert budget_destination(darwin[0..i], true, true) == .None }
 }
 
 test "invalid control lengths cannot grant multicast treatment" {
     let short: Vec<u8> = [12,0,0,0,0,0,0,0,26,0,0,0]
-    assert destination_ip(short, true, false) == .None
-    assert destination_ip(Vec.filled<u8>(64, 255), false, false) == .None
-    assert destination_ip(Vec.filled<u8>(64, 0), true, true) == .None
+    assert budget_destination(short, true, false) == .None
+    assert budget_destination(Vec.filled<u8>(64, 255), false, false) == .None
+    assert budget_destination(Vec.filled<u8>(64, 0), true, true) == .None
 }
 
 test "IPv4 distinguishes direct unicast from link multicast" {
-    let iface = fixture_link(3, "192.0.2.1")?.iface
+    let link = fixture_link(3, "192.0.2.1")?
+    defer discard_link(move link)
+    let iface = link.iface
     let here = iface.addresses[0]
     let local = std.sys.IpAddr.parse("192.0.2.17")?
     let remote = std.sys.IpAddr.parse("198.51.100.2")?
@@ -84,11 +86,12 @@ test "off-prefix replies stay multicast even with QU or a legacy source port" {
 }
 
 test "destination filtering precedes cache changes" {
-    provide { Multicast } {
+    provide { Live } {
         let st = State { options: Options { unsolicited: true }, loop4: true, loop6: true }
+        defer discard_state(move st)
         let link = fixture_link(3, "192.0.2.1")?
         let local = link.iface.addresses[0]
-        st.links.push(move link)
+        st.links.push_linear(move link)
         let peer = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("198.51.100.8")?, 5353)
         let data = sample()?.announcement()?.encode()?
         let msg = Incoming { link: 0, peer: peer, destination: local, data: move data }
@@ -98,4 +101,9 @@ test "destination filtering precedes cache changes" {
         receive(mut st, msg, 1)?
         assert !st.links[0].cache.entries.is_empty()
     }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_destination(control: [u8], darwin: bool, v6: bool) -> Option<std.sys.IpAddr> {
+    destination_ip(control, darwin, v6)
 }
