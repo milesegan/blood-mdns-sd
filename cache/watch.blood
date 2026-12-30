@@ -1,0 +1,151 @@
+namespace mdns_sd
+
+@derive(Eq, Show)
+pub enum ServiceEvent {
+    SearchStarted(str)
+    ServiceFound(str, str)
+    ServiceResolved(ResolvedService)
+    ServiceRemoved(str, str)
+    AddressesFound(str, Vec<std.sys.IpAddr>)
+    AddressesRemoved(str, Vec<std.sys.IpAddr>)
+    SearchStopped(str)
+    NameConflict(str)
+    SearchTimeout(str)
+}
+
+priv struct Watch {
+    name: str
+    host: bool
+    subtypes: bool = false
+    next: u64 = 0
+    interval: u64 = 1000
+    found: Set<str> = Set.new<str>()
+    resolved: Vec<ResolvedService> = []
+    withdrawn: Set<str> = Set.new<str>()
+    missing_hosts: Vec<str> = []
+    addresses: Vec<std.sys.IpAddr> = []
+}
+
+@derive(Eq, Copy)
+pub enum Search {
+    Browse
+    CacheOnly
+    Hostname
+}
+
+pub fn Cache.watch(mut c: Cache, name: str, mode: Search = .Browse, subtypes: bool = false) fails { NameError } {
+    let host = mode == .Hostname
+    let live = mode != .CacheOnly
+    if host {
+        if !local_name(name) { fail .InvalidName }
+    } else if !same(name, META) { let _ = primary_type(name)? }
+    let b = std.bytes.Bytes.new()
+    write_name(mut b, name)?
+    if live { c.stop(name) }
+    let w = Watch { name: name.clone(), host: host, subtypes: subtypes }
+    c.events.push(.SearchStarted(name.clone()))
+    refresh(mut w, c.entries, c.owners, mut c.events)
+    if live { c.watches.push(move w) }
+}
+
+pub fn Cache.stop(mut c: Cache, name: str) {
+    for i in 0..c.watches.len() {
+        if same(c.watches[i].name, name) {
+            let _ = c.watches.remove(i) ?? return
+            c.events.push(.SearchStopped(name.clone()))
+            return
+        }
+    }
+}
+
+pub fn Cache.drain(mut c: Cache) -> Vec<ServiceEvent> {
+    std.mem.replace(mut c.events, [])
+}
+
+priv fn notify(mut c: Cache) {
+    index_owners(mut c)
+    for j in 0..c.watches.len() {
+        refresh(mut c.watches[j], c.entries, c.owners, mut c.events)
+    }
+}
+
+priv fn refresh(mut w: Watch, entries: [Entry], owners: Map<u64, u64>, mut events: Vec<ServiceEvent>) {
+    if w.host {
+        let ips = addresses(entries, owners, w.name)
+        let added: Vec<std.sys.IpAddr> = []
+        let removed: Vec<std.sys.IpAddr> = []
+        for ip in ips { if !w.addresses.contains(ip) { added.push(ip) } }
+        for ip in w.addresses { if !ips.contains(ip) { removed.push(ip) } }
+        if !added.is_empty() { events.push(.AddressesFound(w.name.clone(), move added)) }
+        if !removed.is_empty() { events.push(.AddressesRemoved(w.name.clone(), move removed)) }
+        w.addresses = move ips
+        return
+    }
+    let found: Set<str> = Set.new<str>()
+    let resolved: Vec<ResolvedService> = []
+    let withdrawn: Set<str> = Set.new<str>()
+    let missing: Vec<str> = []
+    for e in entries {
+        let r = e.record
+        if r.kind() != PTR || !same(r.name, w.name) { continue }
+        let _ = found.insert(target(r).to_owned())
+        if !w.found.contains(target(r)) {
+            events.push(.ServiceFound(w.name.clone(), target(r).to_owned()))
+            w.next = 0
+            w.interval = 1000
+        }
+        let result = resolve(entries, owners, r)
+        if move result is .Some(info) {
+            if w.subtypes {
+                for sub in entries {
+                    let t = sub.record
+                    if t.kind() == PTR && same(target(t), target(r)) && subtype_offset(t.name) > 0 {
+                        if !info.live_subtypes.contains(t.name) { info.live_subtypes.push(t.name.clone()) }
+                    }
+                }
+            }
+            if w.withdrawn.contains(target(r)) { events.push(.ServiceFound(w.name.clone(), target(r).to_owned())) }
+            // Remaining TTL and ASCII case changes are refreshes, not new services.
+            let unchanged = for old in w.resolved {
+                if same(old.fullname, info.fullname) && same(old.hostname, info.hostname) &&
+                   old.port == info.port && old.priority == info.priority && old.weight == info.weight &&
+                   old.addresses == info.addresses && old.properties == info.properties &&
+                   old.live_subtypes == info.live_subtypes { break true }
+            } else { false }
+            if !unchanged { events.push(.ServiceResolved(info.clone())) }
+            resolved.push(move info)
+            continue
+        }
+        // A late SRV can reveal a new address lookup after browse backoff.
+        let next = owners.lookup(owner_key(target(r)))
+        while next is .Some(i) {
+            let srv = entries[i].record
+            next = entries[i].next_owner
+            if srv.kind() == SRV && same(srv.name, target(r)) && !target(srv).is_empty() {
+                if !w.missing_hosts.contains(target(srv)) { w.next = 0; w.interval = 1000 }
+                if !missing.contains(target(srv)) { missing.push(target(srv).to_owned()) }
+            }
+        }
+        if w.withdrawn.contains(target(r)) {
+            let _ = withdrawn.insert(target(r).to_owned())
+        } else {
+            for old in w.resolved {
+                if same(old.fullname, target(r)) {
+                    // Keep querying while the PTR survives, but retire the stale endpoint.
+                    events.push(.ServiceRemoved(w.name.clone(), target(r).to_owned()))
+                    let _ = withdrawn.insert(target(r).to_owned())
+                    w.next = 0
+                    w.interval = 1000
+                    break
+                }
+            }
+        }
+    }
+    for name in w.found.items_view() {
+        if !found.contains(name) && !w.withdrawn.contains(name) { events.push(.ServiceRemoved(w.name.clone(), name.clone())) }
+    }
+    w.missing_hosts = move missing
+    w.withdrawn = move withdrawn
+    w.found = move found
+    w.resolved = move resolved
+}

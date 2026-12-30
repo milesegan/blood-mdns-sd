@@ -1,0 +1,143 @@
+namespace mdns_sd
+
+priv linear struct Socket { fd: i32 }
+
+priv fn descriptor(socket: Option<Socket>) -> i32 {
+    if socket is .Some(s) { return s.fd }
+    -1
+}
+
+priv fn acquire(mut last: Option<NetworkError>, iface: Interface, v6: bool, port: u16, echo: bool) -> Option<Socket> needs { Transport } {
+    let fd = Transport.open(iface, v6, port, echo) catch { err => { last = .Some(err); return .None } }
+    if fd < 0 { return .None }
+    .Some(Socket { fd: fd })
+}
+
+priv linear struct Link {
+    iface: Interface
+    v4: Option<Socket> = .None
+    v6: Option<Socket> = .None
+    cache: Cache = Cache {}
+    services: Vec<Publication> = []
+    pending: Vec<Pending> = []
+    recent: Vec<Recent> = []
+    defenses: Vec<Defense> = []
+    withdrawals: Vec<Withdrawal> = []
+    max_v4: PacketLimit = 1452
+    max_v6: PacketLimit = 1452
+}
+
+priv fn release_socket(move socket: Option<Socket>) needs { Transport } {
+    if move socket is .Some(s) {
+        let Socket { fd } = move s
+        Transport.close(fd)
+    }
+}
+
+priv fn close_link(move link: Link) needs { Transport } {
+    let Link { v4, v6, .. } = move link
+    release_socket(move v4)
+    release_socket(move v6)
+}
+
+priv struct Rule {
+    kind: IfKind
+    on: bool
+}
+
+priv struct Limit {
+    kind: IfKind
+    size: PacketLimit
+}
+
+priv fn retire(mut st: State, i: u64) needs { Runtime } requires i < st.links.len() {
+    st.links.swap(i, st.links.len() - 1)
+    let link = st.links.pop_linear() ?? return
+    defer close_link(move link)
+
+    while !link.services.is_empty() {
+        let item = link.services.pop() ?? break
+        goodbye(link, item, st.options.port, mut st.metrics) catch { err => report(mut st, .Error(err)) }
+    }
+    link.cache.entries.clear()
+    notify(mut link.cache)
+    let pending = link.cache.drain()
+    for event in move pending {
+        st.events.push(scoped(link.iface.index, move event))
+    }
+}
+
+priv fn apply_limits(mut link: Link, limits: [Limit]) {
+    for rule in limits {
+        if matches(rule.kind, link.iface, false) { link.max_v4 = rule.size }
+        if matches(rule.kind, link.iface, true) { link.max_v6 = rule.size }
+    }
+}
+
+priv fn rescan(mut st: State, force: bool) needs { Runtime } fails { Error } {
+    let now = now_ms()
+    st.next_check = next_scan(st.options.ip_check_interval, now)
+    let all = interfaces() catch { e => fail .Io(e) }
+    let previous: Vec<Interface> = []
+    for active in st.links { previous.push(active.iface.clone()) }
+    let i = st.links.len()
+    while i > 0 {
+        i -= 1
+        let iface = st.links[i].iface
+        let changed = force && (enabled(st, iface, false) != (st.links[i].v4.is_some()) ||
+            enabled(st, iface, true) != (st.links[i].v6.is_some()))
+        if changed || !all.contains(iface) { retire(mut st, i) }
+    }
+    for iface in all {
+        let existing = false
+        for j in 0..st.links.len() {
+            if st.links[j].iface != iface { continue }
+            existing = true
+            // Retry a failed family independently, keeping the other socket and its cache.
+            if st.links[j].v4.is_none() && enabled(st, iface, false) {
+                release_socket(std.mem.replace(mut st.links[j].v4, acquire(mut st.last_open_error, iface, false, st.options.port, st.loop4)))
+                if st.links[j].v4.is_some() { for s in st.registrations { install(mut st.links[j], s, now) } }
+            }
+            if st.links[j].v6.is_none() && enabled(st, iface, true) {
+                release_socket(std.mem.replace(mut st.links[j].v6, acquire(mut st.last_open_error, iface, true, st.options.port, st.loop6)))
+                if st.links[j].v6.is_some() { for s in st.registrations { install(mut st.links[j], s, now) } }
+            }
+        }
+        if existing { continue }
+        let link = Link { iface: iface.clone() }
+        if enabled(st, iface, false) {
+            release_socket(std.mem.replace(mut link.v4, acquire(mut st.last_open_error, iface, false, st.options.port, st.loop4)))
+            if link.v4.is_none() { report(mut st, .SocketError(iface.name.clone(), false)) }
+        }
+        if enabled(st, iface, true) {
+            release_socket(std.mem.replace(mut link.v6, acquire(mut st.last_open_error, iface, true, st.options.port, st.loop6)))
+            if link.v6.is_none() { report(mut st, .SocketError(iface.name.clone(), true)) }
+        }
+        if link.v4.is_none() && link.v6.is_none() { close_link(move link); continue }
+        apply_limits(mut link, st.limits)
+
+        for s in st.registrations { install(mut link, s, now) }
+        for w in st.searches {
+            link.cache.watch(w.name, w.mode, w.subtypes) catch { err => { close_link(move link); fail .Name(err) } }
+        }
+        st.links.push_linear(move link)
+    }
+    for iface in previous {
+        for ip in iface.addresses {
+            let kept = for active in st.links {
+                if active.iface.index == iface.index && active.iface.addresses.contains(ip) { break true }
+            } else { false }
+            if !kept { report(mut st, .IpDel(ip, iface.index)) }
+        }
+    }
+    for i in 0..st.links.len() {
+        let index = st.links[i].iface.index
+        for j in 0..st.links[i].iface.addresses.len() {
+            let ip = st.links[i].iface.addresses[j]
+            let kept = for old in previous {
+                if old.index == index && old.addresses.contains(ip) { break true }
+            } else { false }
+            if !kept { report(mut st, .IpAdd(ip, index)) }
+        }
+    }
+}

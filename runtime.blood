@@ -1,7 +1,24 @@
 namespace mdns_sd
 
+@derive(Eq, Show)
+pub struct Interface {
+    pub index: u32
+    pub name: str
+    pub addresses: Vec<std.sys.IpAddr> = []
+    pub loopback: bool = false
+    pub masks: Vec<Vec<u8>> = []
+}
+
+pub struct Incoming {
+    pub link: u64
+    pub peer: std.sys.SocketAddr
+    pub destination: std.sys.IpAddr
+    pub data: Vec<u8>
+}
+
 /// Monotonic milliseconds. The daemon uses a separate source for jitter.
 pub shareable service Clock { fn now() -> u64; }
+
 pub shareable service Jitter { fn sample() -> u64; }
 pub shareable service Interfaces { fn list() -> Vec<Interface> fails { NetworkError }; }
 
@@ -24,6 +41,7 @@ pub shareable service Transport {
 
 pub layer Clock.Live: Clock { fn now() -> u64 { std.perf.now_ns() / 1000000 } }
 pub layer Jitter.Live: Jitter { fn sample() -> u64 { std.perf.now_ns() } }
+
 pub layer Interfaces.Live: Interfaces needs { Multicast } {
     fn list() -> Vec<Interface> fails { NetworkError } { live_interfaces()? }
 }

@@ -1,0 +1,73 @@
+namespace mdns_sd
+
+// Fold only DNS ASCII case. Always compare the owner too, including on collisions.
+@overflow(wrap)
+priv fn owner_key(name: str) -> u64 {
+    let key: u64 = 14695981039346656037
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 65 && c <= 90 { c += 32 }
+        key = (key ^ c.to_u64()) * 1099511628211
+    }
+    key
+}
+
+// Rebuild in reverse after removals so each chain retains wire order.
+priv fn index_owners(mut c: Cache) {
+    c.owners.clear()
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        let key = owner_key(c.entries[i].record.name)
+        c.entries[i].next_owner = c.owners.lookup(key)
+        c.owners.insert(key, i)
+    }
+}
+
+priv fn has_address(entries: [Entry], owners: Map<u64, u64>, host: str) -> bool {
+    let next = owners.lookup(owner_key(host))
+    while next is .Some(i) {
+        let r = entries[i].record
+        if same(host, r.name) && r.data is .Address(_) { return true }
+        next = entries[i].next_owner
+    }
+    false
+}
+
+priv fn addresses(entries: [Entry], owners: Map<u64, u64>, host: str) -> Vec<std.sys.IpAddr> {
+    let ips: Vec<std.sys.IpAddr> = []
+    let next = owners.lookup(owner_key(host))
+    while next is .Some(i) {
+        let e = entries[i]
+        next = e.next_owner
+        if same(e.record.name, host) {
+            if address(e.record) is .Some(ip) { ips.push(ip) }
+        }
+    }
+    ips
+}
+
+priv fn resolve(entries: [Entry], owners: Map<u64, u64>, ptr: Record) -> Option<ResolvedService> {
+    let start = subtype_offset(ptr.name)
+    let s = ResolvedService { service_type: ptr.name[start..ptr.name.len()].clone(), fullname: target(ptr).to_owned(), hostname: "", port: 0, other_ttl: ptr.ttl }
+    if start > 0 { s.subtype = ptr.name.clone() }
+    let next = owners.lookup(owner_key(s.fullname))
+    while next is .Some(i) {
+        let r = entries[i].record
+        next = entries[i].next_owner
+        if !same(r.name, s.fullname) { continue }
+        if r.data is .Srv(service) {
+            s.hostname = service.target.clone()
+            s.port = service.port
+            s.weight = service.weight
+            s.priority = service.priority
+            s.host_ttl = r.ttl
+        } else if r.data is .Txt(raw) {
+            s.properties = decode_txt(raw) ?? []
+        }
+    }
+    if s.hostname.is_empty() { return .None }
+    s.addresses = addresses(entries, owners, s.hostname)
+    if s.addresses.is_empty() { return .None }
+    .Some(move s)
+}

@@ -1,0 +1,63 @@
+namespace mdns_sd
+
+// Never split inside a resource record. Each chunk gets its own compression
+// dictionary. Query continuations carry known answers without the questions.
+priv fn fits(p: Packet, limit: u64) -> bool fails { PacketError } {
+    let bytes = p.encode() catch {
+        PacketError.TooLarge => return false
+        _ => ?
+    }
+    bytes.len() <= limit
+}
+
+priv fn append_record(mut p: Packet, section: u8, r: Record) {
+    if section == 0 { p.answers.push(r.clone()) }
+    else if section == 1 { p.authorities.push(r.clone()) }
+    else { p.additional.push(r.clone()) }
+}
+
+pub fn Packet.datagrams(p: Packet, limit: u64 = 9000) -> Vec<Vec<u8>> fails { PacketError } {
+    split_packet(p, limit, limit)?
+}
+
+priv fn split_packet(p: Packet, limit: u64, absolute: u64) -> Vec<Vec<u8>> fails { PacketError } ensures { parts => !parts.is_empty() } {
+    if limit < 12 || limit > 9000 { fail .TooLarge }
+    let single = p.encode() catch { PacketError.TooLarge => [], _ => ? }
+    if !single.is_empty() && single.len() <= limit { return [move single] }
+    let out: Vec<Vec<u8>> = []
+    let base = Packet { response: p.response, id: p.id }
+    let part = base.clone()
+    for q in p.questions {
+        part.questions.push(q.clone())
+        if !fits(part, limit)? {
+            let last = part.questions.pop() ?? fail .TooLarge
+            if part.questions.is_empty() { fail .TooLarge }
+            out.push(part.encode()?)
+            part = base.clone()
+            part.questions.push(move last)
+            if !fits(part, limit)? { fail .TooLarge }
+        }
+    }
+    if !p.authorities.is_empty() || p.id != 0 { base.questions = p.questions.clone() }
+    for index in 0..3 {
+        let section = index.to_u8()
+        let records = if section == 0 { p.answers } else if section == 1 { p.authorities } else { p.additional }
+        for r in records {
+            append_record(mut part, section, r)
+            if fits(part, limit)? { continue }
+            if section == 0 { let _ = part.answers.pop() ?? fail .TooLarge }
+            else if section == 1 { let _ = part.authorities.pop() ?? fail .TooLarge }
+            else { let _ = part.additional.pop() ?? fail .TooLarge }
+            if !part.response && section == 0 { part.truncated = true }
+            if !part.answers.is_empty() || !part.authorities.is_empty() || !part.additional.is_empty() ||
+                (!part.questions.is_empty() && base.questions.is_empty()) {
+                out.push(part.encode()?)
+            }
+            part = base.clone()
+            append_record(mut part, section, r)
+            if !fits(part, absolute)? { fail .TooLarge }
+        }
+    }
+    out.push(part.encode()?)
+    out
+}

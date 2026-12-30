@@ -1,0 +1,102 @@
+namespace mdns_sd
+
+test "subtype and escaped UTF-8 instance" {
+    let s = sample()?
+    assert s.hostname == "pc.local."
+    assert s.ty == "_http._tcp.local."
+    assert instance_name_unescaped(s.fullname) == "Café.\\One"
+    assert s.get_addresses_v4().len() == 1
+    let .Some(prop) = s.property("PATH") else { assert false; return }
+    assert prop.as_text() == .Some("/")
+    let p = s.announcement()?
+    assert Packet.decode(p.encode()?)? == p
+}
+
+test "binary, empty and boolean TXT with first-key precedence" {
+    let props: Vec<TxtProperty> = [
+        TxtProperty { key: "flag" },
+        TxtProperty.text("Flag", "ignored"),
+        TxtProperty.text("empty", ""),
+        TxtProperty { key: "data", value: .Value([255, 0, 61]) }
+    ]
+    let decoded = decode_txt(encode_txt(props)?)?
+    assert decoded.len() == 3
+    assert decoded[0].value == .Flag
+    assert decoded[1].value == .Value([])
+    assert decoded[2] == props[3]
+    assert decoded[2].as_text().is_none() && decoded[1].as_text() == .Some("")
+    assert encode_txt([])? == [0]
+}
+
+priv fn invalid_txt(props: [TxtProperty]) -> bool {
+    let _ = encode_txt(props) ?? return true
+    false
+}
+
+test "TXT bounds and invalid keys" {
+    assert invalid_txt([TxtProperty.text("a=b", "x")])
+    assert invalid_txt([TxtProperty.text("é", "")])
+    assert invalid_txt([TxtProperty { key: "k", value: .Value(Vec.filled<u8>(254, 0)) }])
+    assert !invalid_txt([TxtProperty { key: "k", value: .Value(Vec.filled<u8>(253, 0)) }])
+}
+
+test "registration ranges are checked without trapping" {
+    assert RegistrationTtl.check(9).is_none() && RegistrationTtl.check(10).is_some()
+    assert RegistrationTtl.check(2147483648).is_none()
+    assert PacketLimit.check(511).is_none() && PacketLimit.check(8952).is_some()
+    assert PacketLimit.check(8953).is_none() && ServiceNameLimit.check(31).is_none()
+}
+
+test "address and service validation" {
+    let bad_ip = false
+    let _ = fixture_registration("_http._tcp.local.", "x", "x.local.", "192.0.2.999", 80) catch {
+        ConfigError.InvalidAddress => { bad_ip = true; sample()? }
+        _ => ?
+    }
+    assert bad_ip
+    for ty in ["_123._udp.local.", "_-bad._tcp.local.", "_bad._sctp.local.", "x._udp.local."] {
+        let _ = fixture_registration(ty, "x", "x.local.", "", 80) ?? continue
+        assert false
+    }
+}
+
+test "service" {
+    let s = fixture_registration("_http._tcp.local.", "A.B", "pc.local.", "127.0.0.1,::1", 80, [TxtProperty.text("K", "v")])?
+    assert s.fullname == "A\\.B._http._tcp.local."
+    assert s.addresses.len() == 2
+    assert s.property("k").is_some()
+}
+
+test "automatic, combined and explicit registration addresses" {
+    let address = std.sys.IpAddr.parse("192.0.2.2")?
+    let link = fixture_link(1, "192.0.2.1")?
+    defer discard_link(move link)
+    let s = Registration.new(service_type: "_http._tcp.local.", instance: "Desk.1", hostname: "test.local.",
+        port: 80, addresses: .Combined([address, address]), host_ttl: 10,
+        properties: [TxtProperty { key: "flag" }, TxtProperty.text("path", "")])?
+    let local = localize(s, link)
+    assert local.addresses == [link.iface.addresses[0], address]
+    assert instance_name_unescaped(s.fullname()) == "Desk.1"
+    let .Some(flag) = s.property("FLAG") else { assert false; return }
+    let .Some(path) = s.property("path") else { assert false; return }
+    assert flag.value == .Flag && path.value == .Value([]) && s.property("missing").is_none()
+    assert local.announcement()?.answers[1].ttl == 10
+    assert local.announcement(true)?.answers[1].ttl == 0
+    let _ = Registration.new(service_type: "_http._tcp.local.", instance: "Desk", hostname: "pc.local.",
+        port: 80, addresses: .Explicit([])) catch {
+        ConfigError.InvalidAddress => return
+        _ => ?
+    }
+    assert false
+}
+
+test "reject ambiguous instance labels during registration" {
+    provide { Live } {
+        let d = ServiceDaemon { state: State { options: Options {}, loop4: true, loop6: true } }
+        defer ServiceDaemon.shutdown(move d)
+        let s = sample()?
+        s.fullname = "one.two._http._tcp.local."
+        let _ = d.register(s) ?? return
+        assert false
+    }
+}

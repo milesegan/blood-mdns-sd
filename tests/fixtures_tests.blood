@@ -1,0 +1,33 @@
+namespace mdns_sd
+
+priv fn sample() -> Registration fails { NameError, ConfigError } {
+    fixture_registration("_printer._sub._http._tcp.local.", "Café.\\One", "pc.local.local.", "192.0.2.1,::1,192.0.2.1", 80, [TxtProperty.text("path", "/")])?
+}
+
+priv fn fixture_registration(ty: str, instance: str, hostname: str, addresses: str, port: u16, properties: [TxtProperty] = []) -> Registration fails { NameError, ConfigError } {
+    let ips: Vec<std.sys.IpAddr> = []
+    if !addresses.is_empty() {
+        for item in addresses.split(",") { ips.push(std.sys.IpAddr.parse(item) ?? fail .InvalidAddress) }
+    }
+    let mode: Addresses = if ips.is_empty() { .Auto } else { .Explicit(move ips) }
+    Registration.new(service_type: ty.clone(), instance: instance.clone(), hostname: hostname.clone(),
+        addresses: move mode, port: port, properties: properties.to_vec())?
+}
+
+priv fn fixture_link(index: u32, ip: str) -> Link fails { ConfigError } {
+    let v = std.sys.IpAddr.parse(ip) ?? fail .InvalidAddress
+    let iface = Interface { name: "en$index", index: index, addresses: [v], masks: [[255,255,255,0]] }
+    Link { iface: move iface, v4: .Some(Socket { fd: 42 }) }
+}
+
+// These descriptors are synthetic. Never pass them to the host.
+priv fn discard_link(move link: Link) {
+    let Link { v4, v6, .. } = move link
+    if move v4 is .Some(s) { let Socket { fd } = move s }
+    if move v6 is .Some(s) { let Socket { fd } = move s }
+}
+
+priv fn discard_state(move st: State) {
+    let State { links, .. } = move st
+    Vec.drain_with(move links) { move link => discard_link(move link) }
+}

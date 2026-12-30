@@ -1,0 +1,59 @@
+namespace mdns_sd
+
+@derive(Eq, Show)
+pub enum DaemonEvent {
+    Announce(str, u32)
+    Respond(str, u32)
+    NameChange(str, str, u32)
+    IpAdd(std.sys.IpAddr, u32)
+    IpDel(std.sys.IpAddr, u32)
+    SocketError(str, bool)
+    Error(Error)
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    SearchStarted(str)
+    SearchStopped(str)
+    SearchTimeout(str)
+    Found(u32, str, str)
+    Resolved(u32, ResolvedService)
+    Removed(u32, str, str)
+    AddressesFound(u32, str, Vec<std.sys.IpAddr>)
+    AddressesRemoved(u32, str, Vec<std.sys.IpAddr>)
+    NameConflict(u32, str)
+    Monitor(DaemonEvent)
+    Unregistered(str, bool)
+    Status(Vec<SocketState>)
+    Metrics(Metrics)
+    Error(Error)
+    Shutdown
+}
+
+priv fn scoped(index: u32, move event: ServiceEvent) -> Event {
+    match move event {
+        .SearchStarted(name) => .SearchStarted(move name)
+        .SearchStopped(name) => .SearchStopped(move name)
+        .SearchTimeout(name) => .SearchTimeout(move name)
+        .ServiceFound(ty, name) => .Found(index, move ty, move name)
+        .ServiceResolved(info) => .Resolved(index, move info)
+        .ServiceRemoved(ty, name) => .Removed(index, move ty, move name)
+        .AddressesFound(name, ips) => .AddressesFound(index, move name, move ips)
+        .AddressesRemoved(name, ips) => .AddressesRemoved(index, move name, move ips)
+        .NameConflict(name) => .NameConflict(index, move name)
+    }
+}
+
+priv fn report(mut st: State, move event: DaemonEvent) {
+    if st.monitoring && st.events.len() < 1024 { st.events.push(.Monitor(move event)) }
+}
+
+priv fn collect_events(mut st: State, i: u64) {
+    let index = st.links[i].iface.index
+    let pending = st.links[i].cache.drain()
+    for event in move pending {
+        if event is .SearchStarted(_) { continue }
+        if event is .SearchStopped(_) { continue }
+        st.events.push(scoped(index, move event))
+    }
+}

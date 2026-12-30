@@ -1,0 +1,93 @@
+namespace mdns_sd
+
+test "known answers and legacy reply" {
+    let s = sample()?
+    let q = Packet { id: 42, questions: [Question { name: s.ty.clone() }] }
+    let p = response(s, q, true)?
+    assert p.id == 42
+    assert p.answers[0].ttl == 10
+    assert !p.additional[0].flush
+    q.answers = s.announcement()?.answers
+    assert response(s, q, false)?.answers.is_empty()
+}
+
+test "service type enumeration" {
+    let s = sample()?
+    let q = Packet { questions: [Question { name: META }] }
+    let p = response(s, q, false)?
+    assert p.answers.len() == 1
+    assert target(p.answers[0]) == s.ty
+}
+
+test "negative host replies include the actual address bitmap" {
+    let s = fixture_registration("_http._tcp.local.", "A", "h.local.", "127.0.0.1", 10)?
+    let kinds: Vec<u16> = [AAAA, SVCB, HTTPS]
+    for kind in kinds {
+        let q = Packet { questions: [Question { name: "H.LOCAL.", kind: kind }] }
+        let p = response(s, q, false)?
+        assert p.answers.len() == 1 && p.answers[0].kind() == NSEC
+        assert p.answers[0].data == .Nsec(s.hostname.clone(), [0,1,64])
+        assert Packet.decode(p.encode()?)? == p
+    }
+}
+
+test "known answers suppress at half TTL" {
+    let s = sample()?
+    let q = Packet { questions: [Question { name: s.ty.clone() }], answers: [s.announcement()?.answers[0].clone()] }
+    q.answers[0].ttl = 2250
+    assert response(s, q, false)?.answers.is_empty()
+    q.answers[0].ttl = 2249
+    assert response(s, q, false)?.answers.len() == 1
+}
+
+test "multicast response rate limit separates families and probe defense" {
+    let recent: Vec<Recent> = []
+    let p = sample()?.announcement()?
+    let rr = p.answers.clone()
+    rate_limit(mut recent, mut rr, false, 100, 1000)
+    remember(mut recent, rr, false, 100)
+    assert rr.len() == p.answers.len()
+    rate_limit(mut recent, mut rr, true, 110, 1000)
+    remember(mut recent, rr, true, 110)
+    assert rr.len() == p.answers.len()
+    rate_limit(mut recent, mut rr, false, 120, 250)
+    assert rr.is_empty()
+    rr = p.answers.clone()
+    rate_limit(mut recent, mut rr, false, 350, 250)
+    remember(mut recent, rr, false, 350)
+    assert rr.len() == p.answers.len()
+    rate_limit(mut recent, mut rr, false, 1100, 1000)
+    assert rr.is_empty()
+}
+
+test "unrelated PTR filtered while subtype-only answer accepted" {
+    let c = Cache.new()
+    let s = sample()?
+    assert !interested(c, s.announcement()?)
+    c.watch(s.ty)?
+    let p = Packet { response: true, answers: [s.announcement()?.answers[1].clone()] }
+    assert interested(c, p)
+}
+
+test "oversize legacy questions cannot abort response processing" {
+    let s = sample()?
+    for i in 0..8 { s.properties.push(TxtProperty { key: "prop$i", value: .Value(Vec.filled<u8>(200, 7)) }) }
+    let query = Packet { id: 1 }
+    for i in 0..1489 { query.questions.push(Question { name: s.ty.clone() }) }
+    let p = legacy_reply(response(s, query, true)?)?
+    assert p.id == 1 && p.truncated && p.encode()?.len() <= 512
+    query.questions = [Question { name: s.fullname.clone(), kind: TXT }]
+    let txt = legacy_reply(response(s, query, true)?)?
+    assert txt.truncated && txt.questions == query.questions && txt.answers.is_empty()
+    query.questions = [Question { name: s.ty.clone() }]
+    let ptr = legacy_reply(response(s, query, true)?)?
+    assert !ptr.truncated && ptr.answers.len() == 1 && ptr.encode()?.len() <= 512
+}
+
+test "hostname watch accepts matching additional records beside unrelated PTR" {
+    let c = Cache.new()
+    let s = sample()?
+    c.watch(s.hostname, .Hostname)?
+    let reply = response(s, Packet { questions: [Question { name: s.ty.clone() }] }, false)?
+    assert interested(c, reply)
+}

@@ -1,0 +1,103 @@
+namespace mdns_sd
+
+priv fn invalid_packet(d: [u8]) -> bool {
+    let _ = Packet.decode(d) ?? return true
+    false
+}
+
+test "compressed PTR owner and target" {
+    let p = Packet.decode([
+        0,0,132,0,0,1,0,1,0,0,0,0,
+        5,95,104,116,116,112,4,95,116,99,112,5,108,111,99,97,108,0,
+        0,12,0,1,192,12,0,12,0,1,0,0,0,120,0,4,1,65,192,12
+    ])?
+    assert p.answers[0].name == "_http._tcp.local."
+    assert target(p.answers[0]) == "A._http._tcp.local."
+}
+
+test "reject compression loops, forward pointers and truncated labels" {
+    let offsets: Vec<u8> = [12, 13, 255]
+    for offset in offsets {
+        assert invalid_packet([0,0,0,0,0,1,0,0,0,0,0,0,192,offset,0,1,0,1])
+    }
+    assert invalid_packet([0,0,0,0,0,1,0,0,0,0,0,0,6,65])
+}
+
+test "every truncated prefix fails" {
+    let bytes = sample()?.announcement()?.encode()?
+    for i in 0..bytes.len() { assert invalid_packet(bytes[0..i]) }
+}
+
+test "wire" {
+    let s = fixture_registration("_http._tcp.local.", "A.B", "pc.local.", "127.0.0.1,::1", 80)?
+    let p = s.announcement()?
+    assert Packet.decode(p.encode()?)? == p
+}
+
+test "compress repeated owner and suffix" {
+    let p = Packet { questions: [Question { name: "a.local." }, Question { name: "b.local." }, Question { name: "a.local." }] }
+    let d = p.encode()?
+    assert d.len() == 39
+    assert d[27] == 192 && d[28] == 14
+    assert d[33] == 192 && d[34] == 12
+    assert Packet.decode(d)? == p
+}
+
+test "compression resets across response packets" {
+    let p = Packet { response: true }
+    for i in 0..42 {
+        p.answers.push(Record { name: "_http._tcp.local.", data: .Ptr("Service $i._http._tcp.local."), ttl: 4500 })
+    }
+    let chunks = p.datagrams(512)?
+    assert chunks.len() >= 2
+    let records: Vec<Record> = []
+    for bytes in chunks {
+        assert bytes.len() <= 512
+        let part = Packet.decode(bytes)?
+        assert part.response && !part.truncated && !part.answers.is_empty()
+        for r in part.answers { records.push(r.clone()) }
+    }
+    assert records == p.answers
+}
+
+test "known answer query continuation" {
+    let p = Packet { questions: [Question { name: "_http._tcp.local." }] }
+    for i in 0..32 {
+        p.answers.push(Record { name: "_http._tcp.local.", data: .Ptr("Test $i._http._tcp.local."), ttl: 2400 })
+    }
+    let parts = p.datagrams(180)?
+    assert parts.len() > 1
+    for i in 0..parts.len() {
+        let q = Packet.decode(parts[i])?
+        assert q.truncated == (i + 1 < parts.len())
+        assert q.questions.is_empty() == (i > 0)
+    }
+}
+
+test "large TXT stays whole as single oversized record" {
+    let props: Vec<TxtProperty> = []
+    for i in 0..4 { props.push(TxtProperty { key: "k$i", value: .Value(Vec.filled<u8>(220, 1)) }) }
+    let s = fixture_registration("_http._tcp.local.", "Large", "pc.local.", "127.0.0.1", 80, props)?
+    let p = s.announcement()?
+    let parts = split_packet(p, 512, 8952)?
+    let seen = false
+    for bytes in parts {
+        let part = Packet.decode(bytes)?
+        assert !part.answers.is_empty()
+        if bytes.len() > 512 {
+            assert part.answers.len() == 1 && part.answers[0].kind() == TXT
+            let .Txt(raw) = part.answers[0].data else { assert false; return }
+            assert decode_txt(raw)? == props
+            seen = true
+        }
+    }
+    assert seen
+}
+
+test "alias and host info records round trip" {
+    let p = Packet { response: true, answers: [
+        Record { name: "alias.local.", data: .Cname("box.local."), ttl: 10 },
+        Record { name: "box.local.", data: .Hinfo([1,65,1,66]), ttl: 10 }
+    ] }
+    assert Packet.decode(p.encode()?)? == p
+}

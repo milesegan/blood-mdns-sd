@@ -1,0 +1,34 @@
+namespace mdns_sd
+
+@derive(Eq, Show, Copy)
+pub enum NameError { InvalidName }
+
+@derive(Eq, Show, Copy)
+pub enum ConfigError { InvalidProperty, InvalidAddress, InvalidOption }
+
+@derive(Eq, Show, Copy)
+pub enum PacketError { MalformedPacket, TooLarge, InvalidOwner }
+
+@derive(Eq, Show, Copy)
+pub enum ChannelError { Closed, Full }
+
+@derive(Eq, Show, Copy)
+pub enum Operation { Enumerate, Open, Control, Bind, SetOption(i32), Send, Receive, Poll, Allocate }
+
+@derive(Eq, Show, Copy)
+pub struct NetworkError {
+    pub operation: Operation
+    pub code: i32
+}
+
+/// Asynchronous failures and errors crossing the daemon boundary.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    Name(NameError)
+    Config(ConfigError)
+    Packet(PacketError)
+    Io(NetworkError)
+    Channel(ChannelError)
+    NoInterface
+    Invariant
+}

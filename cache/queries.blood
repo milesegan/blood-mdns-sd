@@ -1,0 +1,80 @@
+namespace mdns_sd
+
+pub fn Cache.queries(mut c: Cache, now: u64) -> Vec<Packet> {
+    let packets: Vec<Packet> = []
+    // Refresh records independently of the exponential browse backoff.
+    for i in 0..c.entries.len() {
+        let e = c.entries[i]
+        if e.refresh_at > now || e.expires <= now || e.record.name.is_empty() { continue }
+        let active = false
+        for w in c.watches {
+            if same(w.name, e.record.name) { active = true }
+            if e.record.kind() == SRV || e.record.kind() == TXT {
+                for name in w.found.items_view() {
+                    if same(name, e.record.name) { active = true; break }
+                }
+            }
+            for service in w.resolved {
+                if same(service.hostname, e.record.name) { active = true }
+            }
+        }
+        if active {
+            let q = Packet { questions: [Question { name: e.record.name.clone(), kind: e.record.kind() }] }
+            if !packets.contains(q) { packets.push(move q) }
+        }
+        let step = e.record.ttl.to_u64() * 50
+        let next = if step >= e.expires - now { e.expires } else { now + step }
+        c.entries[i].refresh_at = next
+    }
+    for i in 0..c.watches.len() {
+        let w = c.watches[i]
+        if w.next > now { continue }
+        let q = Packet {}
+        if w.host {
+            q.questions.push(Question { name: w.name.clone(), kind: A })
+            q.questions.push(Question { name: w.name.clone(), kind: AAAA })
+        } else {
+            q.questions.push(Question { name: w.name.clone() })
+            if !same(w.name, META) {
+                for name in w.found.items_view() {
+                    let host = ""
+                    let txt = false
+                    let next = c.owners.lookup(owner_key(name))
+                    while next is .Some(j) {
+                        let e = c.entries[j]
+                        next = e.next_owner
+                        if same(e.record.name, name) {
+                            if e.record.kind() == SRV { host = target(e.record).to_owned() }
+                            if e.record.kind() == TXT { txt = true }
+                        }
+                    }
+                    if host.is_empty() || !txt {
+                        packets.push(Packet { questions: [Question { name: name.clone(), kind: ANY }] })
+                    }
+                    if !host.is_empty() && !has_address(c.entries, c.owners, host) {
+                        packets.push(Packet { questions: [Question { name: host.clone(), kind: A }, Question { name: host.clone(), kind: AAAA }] })
+                    }
+                }
+            }
+        }
+        // Send known answers only while at least half the original TTL remains.
+        for e in c.entries {
+            if e.expires <= now || q.answers.len() >= 8 { continue }
+            let remaining = (e.expires - now) / 1000
+            if remaining * 2 < e.record.ttl.to_u64() { continue }
+            for question in q.questions {
+                if question.kind == e.record.kind() && same(question.name, e.record.name) {
+                    let known = e.record.clone()
+                    known.ttl = remaining.to_u32()
+                    known.flush = false
+                    q.answers.push(move known)
+                }
+            }
+        }
+        packets.push(move q)
+        let interval = w.interval
+        c.watches[i].next = if interval > std.u64.MAX - now { std.u64.MAX } else { now + interval }
+        if interval < 60000 { c.watches[i].interval = interval * 2 }
+    }
+    packets
+}

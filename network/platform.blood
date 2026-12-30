@@ -24,15 +24,6 @@ pub shareable extern service Multicast {
     priv fn read_peer(mut dst: std.os.SockAddrIn, src: u64, size: u64) -> u64 = "memmove"
 }
 
-@derive(Eq, Show)
-pub struct Interface {
-    pub index: u32
-    pub name: str
-    pub addresses: Vec<std.sys.IpAddr> = []
-    pub loopback: bool = false
-    pub masks: Vec<Vec<u8>> = []
-}
-
 // Sources are bounded regions of a live getifaddrs list or recvmsg allocation.
 // Packet contents are never interpreted as pointers.
 priv fn native_bytes(ptr: u64, n: u64) -> Vec<u8> needs { Multicast } ensures { data => data.len() == n } {
@@ -101,33 +92,6 @@ priv fn live_interfaces() -> Vec<Interface> needs { Multicast } fails { NetworkE
     out
 }
 
-priv linear struct Socket { fd: i32 }
-
-priv fn descriptor(socket: Option<Socket>) -> i32 {
-    if socket is .Some(s) { return s.fd }
-    -1
-}
-
-priv fn acquire(mut last: Option<NetworkError>, iface: Interface, v6: bool, port: u16, echo: bool) -> Option<Socket> needs { Transport } {
-    let fd = Transport.open(iface, v6, port, echo) catch { err => { last = .Some(err); return .None } }
-    if fd < 0 { return .None }
-    .Some(Socket { fd: fd })
-}
-
-priv linear struct Link {
-    iface: Interface
-    v4: Option<Socket> = .None
-    v6: Option<Socket> = .None
-    cache: Cache = Cache {}
-    services: Vec<Publication> = []
-    pending: Vec<Pending> = []
-    recent: Vec<Recent> = []
-    defenses: Vec<Defense> = []
-    withdrawals: Vec<Withdrawal> = []
-    max_v4: PacketLimit = 1452
-    max_v6: PacketLimit = 1452
-}
-
 priv fn socket_option(fd: i32, level: i32, key: i32, bytes: [u8]) needs { Multicast } fails { NetworkError } {
     let _ = Multicast.set(fd, level, key, bytes, bytes.len().to_u32()) catch { std.os.Errno { code } => fail NetworkError { operation: .SetOption(key), code: code } }
 }
@@ -136,13 +100,6 @@ priv fn integer_option(fd: i32, level: i32, key: i32, value: u32) needs { Multic
     let b = std.bytes.Bytes.new()
     b.push_u32_le(value)
     socket_option(fd, level, key, b.view_of())?
-}
-
-priv fn group(v6: bool, port: u16, index: u32) -> std.sys.SocketAddr {
-    if v6 {
-        return std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets([255,2,0,0,0,0,0,0,0,0,0,0,0,0,0,251]), port, index)
-    }
-    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([224,0,0,251]), port)
 }
 
 priv fn open_socket(iface: Interface, v6: bool, port: u16, echo: bool) -> i32 needs { Multicast } fails { NetworkError } ensures { fd => fd >= 0 } {
@@ -193,15 +150,33 @@ priv fn open_socket(iface: Interface, v6: bool, port: u16, echo: bool) -> i32 ne
     fd
 }
 
-priv fn release_socket(move socket: Option<Socket>) needs { Transport } {
-    if move socket is .Some(s) {
-        let Socket { fd } = move s
-        Transport.close(fd)
+// Each pollfd occupies one 64-bit word on both supported ABIs. Rotate the
+// starting descriptor once so busy interfaces cannot indefinitely delay other links.
+priv fn live_receive(links: [SocketPair], start: u64, timeout: i32) -> Option<Incoming> needs { Multicast } fails { NetworkError } {
+    let items: Vec<u64> = []
+    let owners: Vec<u64> = []
+    for i in 0..links.len() {
+        for fd in [links[i].v4, links[i].v6] {
+            if fd >= 0 {
+                items.push(fd.to_u64() + 4294967296)
+                owners.push(i)
+            }
+        }
     }
-}
-
-priv fn close_link(move link: Link) needs { Transport } {
-    let Link { v4, v6, .. } = move link
-    release_socket(move v4)
-    release_socket(move v6)
+    let count = items.len()
+    let ready = Multicast.wait(mut items.slice_mut(0, count), std.ffi.CNfds.from_u64(count), timeout) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR { return .None }
+            fail NetworkError { operation: .Poll, code: code }
+        }
+    }
+    if ready == 0 { return .None }
+    for off in 0..count {
+        let i = (off + start) % count
+        if (items[i] & 281474976710656) == 0 { continue }
+        let fd = (items[i] % 4294967296).to_i32()
+        let owner = owners[i]
+        return receive_message(fd, owner, fd == links[owner].v6)?
+    }
+    fail NetworkError { operation: .Poll, code: 0 }
 }

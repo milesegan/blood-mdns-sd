@@ -1,0 +1,120 @@
+namespace mdns_sd
+
+// A pointer consumes two bytes at the original cursor. Subsequent reads
+// follow strictly decreasing offsets and cannot revisit the current label.
+priv fn read_name(d: [u8], mut cursor: u64) -> str fails { PacketError }
+    ensures { name => cursor > 0 && cursor <= d.len() }
+{
+    let pos = cursor
+    let limit = d.len()
+    let size: u64 = 1
+    let name = ""
+    let jumps: u64 = 0
+    loop {
+        if pos >= limit { fail .MalformedPacket }
+        let n = d[pos].to_u64()
+        if n >= 192 {
+            if pos + 2 > limit || jumps >= 128 { fail .MalformedPacket }
+            if jumps == 0 { cursor = pos + 2 }
+            limit = pos
+            pos = (n - 192) * 256 + d[pos + 1].to_u64()
+            jumps += 1
+            continue
+        }
+        pos += 1
+        if n == 0 {
+            if jumps == 0 { cursor = pos }
+            return name
+        }
+        size += n + 1
+        if n > 63 || pos + n > limit || size > 255 { fail .MalformedPacket }
+        let part = std.text.from_utf8_slice(d[pos..pos + n]) ?? fail .MalformedPacket
+        name.push(part.replace("\\", "\\\\").replace(".", "\\."))
+        name.push(".")
+        pos += n
+    }
+}
+
+priv fn read_data(d: [u8], mut pos: u64, end: u64, kind: u16) -> RecordData fails { PacketError }
+    requires pos <= end && end <= d.len()
+{
+    if kind == SRV {
+        if end - pos < 6 { fail .MalformedPacket }
+        let priority = std.bytes.load_u16_be(d, pos)
+        let weight = std.bytes.load_u16_be(d, pos + 2)
+        let port = std.bytes.load_u16_be(d, pos + 4)
+        pos += 6
+        return .Srv(SrvData { target: read_name(d, mut pos)?, priority: priority, weight: weight, port: port })
+    }
+    if kind == PTR || kind == CNAME {
+        let name = read_name(d, mut pos)?
+        if name.is_empty() { fail .MalformedPacket }
+        if kind == PTR { return .Ptr(move name) }
+        return .Cname(move name)
+    }
+    if kind == NSEC {
+        let name = read_name(d, mut pos)?
+        if pos >= end { fail .MalformedPacket }
+        let start = pos
+        while pos < end {
+            if end - pos < 2 { fail .MalformedPacket }
+            let n = d[pos + 1].to_u64()
+            if n == 0 || n > 32 || pos + 2 + n > end { fail .MalformedPacket }
+            pos += 2 + n
+        }
+        return .Nsec(move name, d[start..end].to_vec())
+    }
+    let start = pos
+    pos = end
+    let bytes = d[start..end]
+    if kind == A || kind == AAAA {
+        let ip = parse_ip(bytes, kind == AAAA) ?? fail .MalformedPacket
+        return .Address(ip)
+    }
+    if kind == TXT { let _ = decode_txt(bytes)?; return .Txt(bytes.to_vec()) }
+    if kind == HINFO { return .Hinfo(bytes.to_vec()) }
+    if kind == SVCB { return .Svcb(bytes.to_vec()) }
+    if kind == HTTPS { return .Https(bytes.to_vec()) }
+    fail .MalformedPacket
+}
+
+priv fn read_records(d: [u8], mut pos: u64, count: u16) -> Vec<Record> fails { PacketError } {
+    let out: Vec<Record> = []
+    for _ in 0..count.to_u64() {
+        let name = read_name(d, mut pos)?
+        if pos + 10 > d.len() { fail .MalformedPacket }
+        let kind = std.bytes.load_u16_be(d, pos)
+        let class = std.bytes.load_u16_be(d, pos + 2)
+        let ttl = std.bytes.load_u32_be(d, pos + 4)
+        let end = pos + 10 + std.bytes.load_u16_be(d, pos + 8).to_u64()
+        if end > d.len() { fail .MalformedPacket }
+        pos += 10
+        if class % 32768 != 1 || (kind != SRV && kind != PTR && kind != TXT && kind != A && kind != AAAA && kind != CNAME && kind != HINFO && kind != NSEC && kind != HTTPS && kind != SVCB) {
+            pos = end
+            continue
+        }
+        let data = read_data(d, mut pos, end, kind)?
+        if pos != end { fail .MalformedPacket }
+        out.push(Record { name: move name, data: move data, ttl: ttl, flush: class >= 32768 })
+    }
+    out
+}
+
+pub fn Packet.decode(d: [u8]) -> Packet fails { PacketError } {
+    if d.len() < 12 || d.len() > 9000 || d[2] % 128 >= 8 || d[3] % 16 != 0 { fail .MalformedPacket }
+    let p = Packet { id: std.bytes.load_u16_be(d, 0), response: d[2] >= 128, truncated: (d[2] & 2) != 0 }
+    let pos: u64 = 12
+    for _ in 0..std.bytes.load_u16_be(d, 4).to_u64() {
+        let name = read_name(d, mut pos)?
+        if pos + 4 > d.len() { fail .MalformedPacket }
+        let class = std.bytes.load_u16_be(d, pos + 2)
+        if class % 32768 == 1 || class % 32768 == 255 {
+            p.questions.push(Question { name: move name, kind: std.bytes.load_u16_be(d, pos), unicast: class >= 32768 })
+        }
+        pos += 4
+    }
+    p.answers = read_records(d, mut pos, std.bytes.load_u16_be(d, 6))?
+    p.authorities = read_records(d, mut pos, std.bytes.load_u16_be(d, 8))?
+    p.additional = read_records(d, mut pos, std.bytes.load_u16_be(d, 10))?
+    p
+}

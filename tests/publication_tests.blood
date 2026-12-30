@@ -1,0 +1,157 @@
+namespace mdns_sd
+
+test "name conflict suffixes and UTF-8 label limit" {
+    assert renamed("box-2.local.", true) == "box-3.local."
+    assert renamed("A\\.B (9)._http._tcp.local.", false) == "A\\.B (10)._http._tcp.local."
+    assert renamed("foo.local.", true) == "foo-2.local."
+    let prefix = ""
+    for _ in 0..21 { prefix.push("茶") }
+    let name = renamed("$prefix._http._tcp.local.", false)
+    assert instance_name_unescaped(name).len() <= 63
+    assert name.ends_with(" (2)._http._tcp.local.")
+}
+
+test "simultaneous probe order depends on sorted RDATA" {
+    let s = sample()?
+    let p = s.announcement()?
+    s.port += 1
+    let q = s.announcement()?
+    assert loses_probe(p.answers, q.answers, s.fullname)?
+    assert !loses_probe(q.answers, p.answers, s.fullname)?
+    assert !loses_probe(p.answers, p.answers, s.hostname)?
+    assert disputed(p.answers, q.answers, s.fullname)
+    q.answers[2].ttl = 0
+    assert !disputed(p.answers, q.answers, s.fullname)
+}
+
+test "registration and known answers stay on their own interface" {
+    let a = fixture_link(1, "192.0.2.1")?
+    defer discard_link(move a)
+    let b = fixture_link(2, "198.51.100.1")?
+    defer discard_link(move b)
+    let s = sample()?
+    let local = localize(s, a)
+    assert local.addresses.len() == 1
+    assert localize(s, b).addresses.is_empty()
+    a.cache.watch(s.ty)?
+    b.cache.watch(s.ty)?
+    a.cache.ingest(local.announcement()?, 0)
+    assert a.cache.queries(0)[0].answers.len() == 1
+    assert b.cache.queries(0)[0].answers.is_empty()
+    s.addresses.clear()
+    s.addr_auto = true
+    s.interfaces = [IfKind.IndexV4(2)]
+    assert localize(s, a).addresses.is_empty()
+    assert localize(s, b).addresses == b.iface.addresses
+}
+
+test "IPv6 scoped destination and link-local filtering" {
+    let addr = group(true, 5353, 12)
+    assert addr.scope_id() == 12
+    assert addr.ip().text() == "ff02::fb"
+    let a = fixture_link(12, "192.0.2.1")?
+    defer discard_link(move a)
+    let previous = std.mem.replace(mut a.v6, .Some(Socket { fd: 43 }))
+    if move previous is .Some(old) { let Socket { fd } = move old }
+    a.iface.addresses.push(std.sys.IpAddr.parse("fe80::1234")?)
+    a.iface.addresses.push(std.sys.IpAddr.parse("2001:db8::1234")?)
+    let s = sample()?
+    s.addresses.clear()
+    s.addr_auto = true
+    s.link_local_only = true
+    assert localize(s, a).addresses == [std.sys.IpAddr.parse("fe80::1234")?]
+}
+
+test "fast re-registration cancels delayed goodbye" {
+    provide { Clock.Live, Jitter.Live } {
+        let link = fixture_link(1, "192.0.2.1")?
+        defer discard_link(move link)
+        let s = sample()?
+        install(mut link, s, 1000)
+        let item = link.services.pop()?
+        link.withdrawals.push(Withdrawal { item: move item, due: 1200 })
+        install(mut link, s, 1100)
+        assert link.withdrawals.is_empty()
+        assert link.services.len() == 1
+    }
+}
+
+test "only last publisher withdraws a shared host address" {
+    provide { Clock.Live, Jitter.Live } {
+        let link = fixture_link(1, "192.0.2.1")?
+        defer discard_link(move link)
+        for name in ["First", "Second"] {
+            let s = fixture_registration("_http._tcp.local.", name, "pc.local.", "192.0.2.1", 80)?
+            install(mut link, s, 0)
+            link.services[link.services.len() - 1].phase = .Established
+        }
+        let first = link.services.pop()?
+        assert withdrawal_packet(link, first, false)?.answers.len() == 3
+        let last = link.services.pop()?
+        let p = withdrawal_packet(link, last, false)?
+        assert p.answers.len() == 4 && p.answers[3].kind() == A && p.answers[3].ttl == 0
+    }
+}
+
+test "registration update withdraws only obsolete records" {
+    provide { Clock.Live, Jitter.Live } {
+        let link = fixture_link(1, "192.0.2.1")?
+        defer discard_link(move link)
+        let s = sample()?
+        install(mut link, s, 0)
+        link.services[0].phase = .Established
+        let old = link.services[0].clone()
+        s.subtype = ""
+        s.port = 81
+        install(mut link, s, 1)
+        assert link.services[0].phase == .Updating
+        let p = withdrawal_packet(link, old, false)?
+        assert p.answers.len() == 1 && p.answers[0].name == old.info.subtype
+        s.addresses = [std.sys.IpAddr.parse("198.51.100.1")?]
+        install(mut link, s, 2)
+        assert link.services.is_empty()
+        assert withdrawal_packet(link, old, false)?.answers.len() == 5
+    }
+}
+
+test "shared host addresses do not conflict with one another" {
+    provide { Clock.Live, Jitter.Live } {
+        let link = fixture_link(1, "192.0.2.1")?
+        defer discard_link(move link)
+        let a = fixture_registration("_http._tcp.local.", "First", "pc.local.", "192.0.2.1", 80)?
+        let b = fixture_registration("_http._tcp.local.", "Second", "pc.local.", "192.0.2.2", 81)?
+        install(mut link, a, 0)
+        install(mut link, b, 0)
+        let all = shared_host(link, a, false, true)
+        assert all.addresses.len() == 2
+        assert !disputed(all.announcement()?.answers, b.announcement()?.answers, a.hostname)
+    }
+}
+
+test "conflict rename skips a name in use on the link" {
+    provide { Live } {
+        let st = State { options: Options {}, loop4: true, loop6: true }
+        defer discard_state(move st)
+        let link = fixture_link(1, "192.0.2.1")?
+        st.links.push_linear(move link)
+        let s = fixture_registration("_http._tcp.local.", "Test", "pc.local.", "192.0.2.1", 80)?
+        install(mut st.links[0], s, 0)
+        let other = fixture_registration(s.ty, "Test (2)", s.hostname, "192.0.2.1", 81)?
+        install(mut st.links[0], other, 0)
+        s.port = 90
+        conflict(mut st, 0, s.announcement()?, 1000, false)?
+        assert st.links[0].services[0].info.fullname == "Test (3)._http._tcp.local."
+    }
+}
+
+test "host rename respects entire DNS name limit" {
+    let part = "123456789012345678901234567890123456789012345678901234567890"
+    let name = "$part.$part.$part.$part.aa.local."
+    let check = std.bytes.Bytes.new()
+    write_name(mut check, name)?
+    assert check.len() == 254
+    let next = renamed(name, true)
+    assert next != name
+    write_name(mut check, next)?
+    assert !local_name("foo\\.local.")
+}

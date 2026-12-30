@@ -1,0 +1,60 @@
+namespace mdns_sd
+
+@derive(Copy)
+priv struct Destination {
+    peer: Option<std.sys.SocketAddr> = .None
+    ipv4: bool = true
+    ipv6: bool = true
+}
+
+priv fn group(v6: bool, port: u16, index: u32) -> std.sys.SocketAddr {
+    if v6 {
+        return std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets([255,2,0,0,0,0,0,0,0,0,0,0,0,0,0,251]), port, index)
+    }
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([224,0,0,251]), port)
+}
+
+priv fn send_packet(link: Link, port: u16, packet: Packet, dst: Destination, mut metrics: Metrics) needs { Runtime } fails { Error } {
+    for v6 in [false, true] {
+        let fd = if v6 { descriptor(link.v6) } else { descriptor(link.v4) }
+        if fd < 0 || (v6 && !dst.ipv6) || (!v6 && !dst.ipv4) { continue }
+        let endpoint = group(v6, port, link.iface.index)
+        if dst.peer is .Some(addr) {
+            if is_v6(addr.ip()) != v6 { continue }
+            endpoint = addr
+        }
+        let limit = if v6 { link.max_v6 } else { link.max_v4 }
+        for bytes in split_packet(packet, limit + 0, if v6 { 8952 } else { 8972 }) catch { err => fail .Packet(err) } {
+            Transport.send(fd, bytes, endpoint) catch {
+                err => {
+                    metrics.send_errors += 1
+                    metrics.last_send_error = .Some(err)
+                    continue
+                }
+            }
+            metrics.sent += 1
+        }
+    }
+}
+
+@derive(Eq, Copy)
+priv enum Route {
+    Direct
+    Group
+    MulticastOnly
+}
+
+// RFC 6762 §§5.5 and 11. Only the two link-local mDNS groups establish
+// locality independently of the sender's prefix. Never direct a reply to
+// an off-prefix source, even when a multicast query requests unicast.
+priv fn receive_route(iface: Interface, source: std.sys.IpAddr, dst: std.sys.IpAddr) -> Option<Route> {
+    let v6 = is_v6(source)
+    if v6 != is_v6(dst) { return .None }
+    let local = (v6 && link_local(source)) || on_link(iface, source)
+    if dst == group(v6, 5353, iface.index).ip() {
+        if local { return .Some(.Group) }
+        return .Some(.MulticastOnly)
+    }
+    if local && iface.addresses.contains(dst) { return .Some(.Direct) }
+    .None
+}

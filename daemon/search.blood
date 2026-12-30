@@ -1,5 +1,12 @@
 namespace mdns_sd
 
+priv struct SearchSpec {
+    name: str
+    mode: Search
+    subtypes: bool
+    deadline: Option<u64>
+}
+
 @derive(Copy)
 pub struct BrowseOptions {
     pub live_subtypes: bool = false
@@ -81,64 +88,4 @@ pub fn ServiceDaemon.verify(mut d: ServiceDaemon, fullname: str, timeout_ms: u32
         }
         send_packet(d.state.links[i], d.state.options.port, q, Destination {}, mut d.state.metrics)?
     }
-}
-
-pub fn ServiceDaemon.register(mut d: ServiceDaemon, info: Registration) needs { Runtime } fails { Error } {
-    if !local_name(info.hostname) || !valid_type(info.ty) || info.ty.split(".")[0].len() > d.state.max_name + 1 { fail .Name(.InvalidName) }
-    let instance = instance_name_unescaped(info.fullname)
-    let label = instance.replace("\\", "\\\\").replace(".", "\\.")
-    if instance.is_empty() || instance.len() > 63 || !same(info.fullname, "$label.${info.ty}") { fail .Name(.InvalidName) }
-    if !info.subtype.is_empty() && !same(primary_type(info.subtype) catch { e => fail .Name(e) }, info.ty) { fail .Name(.InvalidName) }
-    let s = info.clone()
-    let ann = s.announcement()?
-    let _ = ann.datagrams(8952) catch { err => fail .Packet(err) }
-    if s.requires_probe { let _ = probe_packet(s, ann).datagrams(8952) catch { err => fail .Packet(err) } }
-    for i in 0..d.state.registrations.len() {
-        if same(d.state.registrations[i].fullname, info.fullname) {
-            let _ = d.state.registrations.remove(i) ?? fail .Invariant
-            break
-        }
-    }
-    for i in 0..d.state.links.len() {
-        let previous: Option<Publication> = .None
-        for item in d.state.links[i].services {
-            if same(item.original, s.fullname) { previous = .Some(item.clone()); break }
-        }
-        install(mut d.state.links[i], s, now_ms())
-        if previous is .Some(old) {
-            goodbye(d.state.links[i], old, d.state.options.port, mut d.state.metrics)?
-        }
-    }
-    d.state.registrations.push(move s)
-}
-
-pub fn ServiceDaemon.unregister(mut d: ServiceDaemon, fullname: str) -> bool needs { Runtime } fails { Error } {
-    let removed = false
-    let name = fullname.clone()
-    for link in d.state.links {
-        for s in link.services { if same(s.info.fullname, fullname) { name = s.original.clone() } }
-    }
-    for original in d.state.registrations {
-        if same(original.fullname, fullname) { name = original.fullname.clone(); break }
-    }
-    for i in 0..d.state.registrations.len() {
-        if same(d.state.registrations[i].fullname, name) {
-            let _ = d.state.registrations.remove(i) ?? fail .Invariant
-            removed = true
-            break
-        }
-    }
-    for i in 0..d.state.links.len() {
-        for j in 0..d.state.links[i].services.len() {
-            if same(d.state.links[i].services[j].original, name) {
-                let s = d.state.links[i].services.remove(j) ?? fail .Invariant
-                goodbye(d.state.links[i], s, d.state.options.port, mut d.state.metrics)?
-                if active(s) {
-                    d.state.links[i].withdrawals.push(Withdrawal { item: move s, due: now_ms() + 120 })
-                }
-                break
-            }
-        }
-    }
-    removed
 }

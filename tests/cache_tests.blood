@@ -1,0 +1,238 @@
+namespace mdns_sd
+
+test "out of order record assembly and expiry" {
+    let c = Cache.new()
+    let s = sample()?
+    c.watch(s.subtype)?
+    let p = s.announcement()?
+    c.ingest(Packet { response: true, answers: [p.answers[1].clone()] }, 0)
+    assert c.drain().len() == 2
+    assert c.queries(1).len() == 2
+    c.ingest(Packet { response: true, additional: p.answers.slice(2, p.answers.len()) }, 2)
+    let .ServiceResolved(info) = c.drain()[0] else { assert false; return }
+    assert info.fullname == s.fullname && info.addresses == s.addresses
+    c.ingest(p, 3)
+    assert c.drain().is_empty()
+    c.expire(4500003)
+    assert c.drain() == [ServiceEvent.ServiceRemoved(s.subtype.clone(), s.fullname.clone())]
+}
+
+test "host lifecycle and cache-only browse" {
+    let c = Cache.new()
+    let s = sample()?
+    c.ingest(s.announcement()?, 0)
+    c.watch(s.ty, .CacheOnly)?
+    assert c.queries(1).is_empty()
+    assert c.drain().len() == 3
+    c.watch(s.hostname, .Hostname)?
+    assert c.drain().len() == 2
+    c.expire(120000)
+    assert c.drain() == [ServiceEvent.AddressesRemoved(s.hostname.clone(), s.addresses.clone())]
+    c.stop(s.hostname)
+    assert c.drain().len() == 1
+}
+
+test "refresh before address TTL expiry" {
+    let c = Cache.new()
+    let s = sample()?
+    c.watch(s.hostname, .Hostname)?
+    c.ingest(s.announcement()?, 0)
+    assert c.queries(0)[0].answers.len() == 2
+    let due = c.queries(96000)
+    assert due.len() == 3
+    assert due[0].questions[0].kind == A
+    assert due[1].questions[0].kind == AAAA
+}
+
+test "cache flush preserves sibling addresses for one second" {
+    let c = Cache.new()
+    let s = sample()?
+    c.watch(s.hostname, .Hostname)?
+    c.ingest(s.announcement()?, 0)
+    let _ = c.drain()
+    let r = Record { name: s.hostname.clone(), ttl: 120, flush: true, data: .Address(std.sys.IpAddr.parse("192.0.2.2")?) }
+    c.ingest(Packet { response: true, answers: [r] }, 1001)
+    assert c.drain().len() == 1
+    c.expire(2000)
+    assert c.drain().is_empty()
+    c.expire(2001)
+    assert c.drain() == [ServiceEvent.AddressesRemoved(s.hostname.clone(), [s.addresses[0]])]
+}
+
+test "cache lifecycle" {
+    let c = Cache.new()
+    let s = fixture_registration("_http._tcp.local.", "Test", "pc.local.", "127.0.0.1,::1", 80)?
+    c.watch(s.ty)?
+    assert c.queries(0).len() == 1
+    c.ingest(s.announcement()?, 1)
+    let events = c.drain()
+    assert events.len() == 3
+    let .ServiceResolved(info) = events[2] else { assert false; return }
+    assert info.fullname == s.fullname && info.port == s.port && info.hostname == s.hostname && info.addresses == s.addresses
+    c.ingest(s.announcement(true)?, 2)
+    assert c.drain().len() == 1
+}
+
+test "owner index survives replacement, expiry, and address deletion" {
+    let c = Cache.new()
+    let s = sample()?
+    c.watch(s.ty)?
+    let other = Registration.new(service_type: "_http._tcp.local.", instance: "Other", hostname: "alias.local.",
+        port: 8080, addresses: .Explicit([std.sys.IpAddr.parse("192.0.2.11")?]), host_ttl: 10)?
+    c.ingest(other.announcement()?, 0)
+    c.ingest(s.announcement()?, 0)
+    let _ = c.drain()
+    s.set_port(1234)
+    c.ingest(s.announcement()?, 1)
+    let events = c.drain()
+    let .ServiceResolved(info) = events[0] else { assert false; return }
+    assert info.port == 1234 && info.property("path").is_some()
+    c.expire(10000)
+    assert has_address(c.entries, c.owners, "PC.local.")
+    assert !has_address(c.entries, c.owners, "alias.local.")
+    c.ingest(s.announcement(true)?, 10001)
+    assert !has_address(c.entries, c.owners, s.hostname)
+}
+
+test "cache updates live subtypes without changing the instance" {
+    let s = sample()?
+    let c = Cache.new()
+    c.watch(s.ty, .Browse, true)?
+    c.ingest(s.announcement()?, 100)
+    let events = c.drain()
+    let .ServiceResolved(info) = events[2] else { assert false; return }
+    assert info.live_subtypes == [s.subtype.clone()]
+    let goodbye = s.announcement(true)?
+    c.ingest(Packet { response: true, answers: [goodbye.answers[1].clone()] }, 200)
+    let changes = c.drain()
+    assert changes.len() == 1
+    let .ServiceResolved(next) = changes[0] else { assert false; return }
+    assert next.live_subtypes.is_empty()
+}
+
+test "case insensitive hostname watch" {
+    let c = Cache.new()
+    c.watch("PC.LOCAL.", .Hostname)?
+    c.ingest(sample()?.announcement()?, 1)
+    let events = c.drain()
+    assert events.len() == 2
+    assert events[1] is .AddressesFound(_, _)
+}
+
+test "cache-only browse terminates without scheduling queries" {
+    provide { Clock.Live, Jitter.Live } {
+        let st = State { options: Options {}, loop4: true, loop6: true }
+        defer discard_state(move st)
+        st.links.push_linear(fixture_link(2, "192.0.2.1")?)
+        let s = sample()?
+        st.links[0].cache.ingest(s.announcement()?, now_ms())
+        start_search(mut st, SearchSpec { name: s.ty.clone(), mode: .CacheOnly, subtypes: true, deadline: .None })?
+        assert st.events.len() == 4
+        assert st.events[3] == .SearchStopped(s.ty.clone())
+        assert st.links[0].cache.watches.is_empty()
+        assert st.searches.is_empty()
+    }
+}
+
+test "cache snapshot leaves a live browse running" {
+    provide { Clock.Live, Jitter.Live } {
+        let st = State { options: Options {}, loop4: true, loop6: true }
+        defer discard_state(move st)
+        st.links.push_linear(fixture_link(1, "192.0.2.4")?)
+        let s = sample()?
+        let spec = SearchSpec { name: s.ty.clone(), mode: .Browse, subtypes: false, deadline: .None }
+        start_search(mut st, spec)?
+        spec.mode = .CacheOnly
+        start_search(mut st, spec)?
+        assert st.searches.len() == 1
+        st.links[0].cache.ingest(s.announcement()?, now_ms())
+        assert st.links[0].cache.drain().len() == 2
+    }
+}
+
+test "loss of the last address withdraws a resolved service once" {
+    let c = Cache.new()
+    let s = sample()?
+    let p = s.announcement()?
+    c.watch(s.ty)?
+    c.ingest(p, 0)
+    let _ = c.drain()
+    c.expire(120000)
+    assert c.drain() == [ServiceEvent.ServiceRemoved(s.ty.clone(), s.fullname.clone())]
+    c.expire(4500000)
+    assert c.drain().is_empty()
+}
+
+test "case-only PTR refresh does not remove and rediscover" {
+    let c = Cache.new()
+    let s = fixture_registration("_http._tcp.local.", "Box", "pc.local.", "192.0.2.5", 80)?
+    c.watch(s.ty)?
+    c.ingest(s.announcement()?, 0)
+    let _ = c.drain()
+    let p = s.announcement()?
+    p.answers[0].data = .Ptr("BOX._HTTP._TCP.LOCAL.")
+    p.answers[0].ttl = 1200
+    c.ingest(p, 1)
+    assert c.drain().is_empty()
+}
+
+test "late SRV triggers immediate address lookup once" {
+    let c = Cache.new()
+    let s = sample()?
+    c.watch(s.ty)?
+    let ann = s.announcement()?
+    c.ingest(Packet { response: true, answers: [ann.answers[0].clone()] }, 0)
+    let _ = c.queries(0)
+    let late = Packet { response: true, answers: [ann.answers[2].clone()] }
+    c.ingest(late, 10)
+    let found = false
+    for q in c.queries(10) {
+        if q.questions[0].name == s.hostname { found = true }
+    }
+    assert found
+    c.ingest(late, 11)
+    assert c.queries(11).is_empty()
+}
+
+test "mixed case subtype announcements resolve under the primary type" {
+    let s = sample()?
+    let p = s.announcement()?
+    p.answers[1].name = "_PRINTER._SUB._HTTP._TCP.LOCAL."
+    let c = Cache.new()
+    c.watch(s.subtype)?
+    c.ingest(p, 0)
+    let events = c.drain()
+    let .ServiceResolved(info) = events[2] else { assert false; return }
+    assert same(info.service_type, s.ty) && same(info.subtype, s.subtype)
+    let _ = ServiceType.parse(p.answers[1].name)?
+}
+
+test "refresh SRV despite different PTR target case" {
+    let s = Registration.new(service_type: "_http._tcp.local.", instance: "Desk", hostname: "pc.local.",
+        port: 80, addresses: .Explicit([.V4(std.sys.Ipv4Addr.from_octets([192,0,2,1]))]))?
+    let p = s.announcement()?
+    p.answers[0].data = .Ptr("DESK._HTTP._TCP.LOCAL.")
+    let c = Cache.new()
+    c.watch(s.ty)?
+    c.ingest(p, 0)
+    let _ = c.queries(0)
+    let refreshed = false
+    for packet in c.queries(96000) {
+        for q in packet.questions { if q.kind == SRV && same(q.name, s.fullname) { refreshed = true } }
+    }
+    assert refreshed
+}
+
+test "a folded subtype marker cannot hide live subtype records" {
+    let c = Cache.new()
+    let s = sample()?
+    c.watch(s.ty, .Browse, true)?
+    let p = s.announcement()?
+    p.answers[1].name = "_printer._SUB._http._tcp.local."
+    let sub = Packet { response: true, answers: [p.answers[1].clone()] }
+    assert interested(c, sub)
+    c.ingest(p, 0)
+    let events = c.drain()
+    let .ServiceResolved(info) = events[2] else { assert false; return }
+    assert info.live_subtypes == [p.answers[1].name.clone()]
+}

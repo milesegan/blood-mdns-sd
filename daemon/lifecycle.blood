@@ -1,0 +1,167 @@
+namespace mdns_sd
+
+pub type PacketLimit = u64 where self >= 512 && self <= 8952
+pub type ServiceNameLimit = u64 where self <= 30
+
+@derive(Copy, Eq, Show)
+pub enum Families { IPv4, IPv6, Both }
+
+pub type ScanSeconds = u32 where self > 0
+
+@derive(Copy, Eq, Show)
+pub enum ScanInterval { Disabled, Every(ScanSeconds) }
+
+priv fn next_scan(interval: ScanInterval, now: u64) -> u64 {
+    match interval {
+        .Disabled => std.u64.MAX
+        .Every(seconds) => now + seconds.to_u64() * 1000
+    }
+}
+
+@derive(Copy)
+pub struct Options {
+    pub port: u16 = 5353
+    pub interface_index: Option<u32> = .None
+    pub families: Families = .Both
+    pub multicast_loop: bool = true
+    pub apple_p2p: bool = false
+    pub ip_check_interval: ScanInterval = .Every(5)
+    pub unsolicited: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Metrics {
+    pub sent: u64 = 0
+    pub received: u64 = 0
+    pub last_send_error: Option<NetworkError> = .None
+    pub send_errors: u64 = 0
+    pub malformed: u64 = 0
+    pub conflicts: u64 = 0
+    pub probes: u64 = 0
+    pub announcements: u64 = 0
+    pub responses: u64 = 0
+    pub queries: u64 = 0
+    pub suppressed: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct SocketState {
+    pub iface: Interface
+    pub ipv4: bool
+    pub ipv6: bool
+}
+
+priv linear struct State {
+    options: Options
+    links: Vec<Link> = Vec.new_linear<Link>()
+    registrations: Vec<Registration> = []
+    searches: Vec<SearchSpec> = []
+    rules: Vec<Rule> = []
+    limits: Vec<Limit> = []
+    events: Vec<Event> = []
+    monitoring: bool = false
+    loop4: bool
+    loop6: bool
+    next_check: u64 = 0
+    max_name: ServiceNameLimit = 15
+    cursor: u64 = 0
+    last_open_error: Option<NetworkError> = .None
+    metrics: Metrics = Metrics {}
+}
+
+pub linear struct ServiceDaemon {
+    priv state: State
+}
+
+priv fn now_ms() -> u64 needs { Clock } { Clock.now() }
+
+priv fn dispose_state(move state: State) needs { Transport } {
+    let State { links, .. } = move state
+    Vec.drain_with(move links) { move link => close_link(move link) }
+}
+
+pub fn ServiceDaemon.new(options: Options = Options {}) -> ServiceDaemon needs { Runtime } fails { Error } {
+    if options.port == 0 { fail .Config(.InvalidOption) }
+    let st = State { options: options, loop4: options.multicast_loop, loop6: options.multicast_loop }
+    errdefer dispose_state(move st)
+    rescan(mut st, false)?
+    if st.links.is_empty() {
+        if st.last_open_error is .Some(err) { fail .Io(err) }
+        fail .NoInterface
+    }
+    ServiceDaemon { state: move st }
+}
+
+pub fn ServiceDaemon.new_with_port(port: u16) -> ServiceDaemon needs { Runtime } fails { Error } {
+    ServiceDaemon.new(Options { port: port })?
+}
+
+pub fn ServiceDaemon.shutdown(move d: ServiceDaemon) needs { Runtime } {
+    let ServiceDaemon { state } = move d
+    defer dispose_state(move state)
+    while !state.links.is_empty() {
+        let last = state.links.len() - 1
+        retire(mut state, last)
+    }
+}
+
+pub fn ServiceDaemon.status(d: ServiceDaemon) -> Vec<SocketState> {
+    let out: Vec<SocketState> = []
+    for link in d.state.links {
+        out.push(SocketState { iface: link.iface.clone(), ipv4: link.v4.is_some(), ipv6: link.v6.is_some() })
+    }
+    out
+}
+
+pub fn ServiceDaemon.monitor(mut d: ServiceDaemon, enabled: bool = true) {
+    d.state.monitoring = enabled
+}
+
+pub fn ServiceDaemon.get_metrics(d: ServiceDaemon) -> Metrics { d.state.metrics.clone() }
+
+pub fn ServiceDaemon.set_service_name_len_max(mut d: ServiceDaemon, n: ServiceNameLimit) {
+    d.state.max_name = n
+}
+
+pub fn ServiceDaemon.set_max_packet_size(mut d: ServiceDaemon, kind: IfKind, size: PacketLimit) {
+    d.state.limits.push(Limit { kind: kind.clone(), size: size })
+    for i in 0..d.state.links.len() { apply_limits(mut d.state.links[i], d.state.limits) }
+}
+
+pub fn ServiceDaemon.get_ip_check_interval(d: ServiceDaemon) -> ScanInterval { d.state.options.ip_check_interval }
+
+pub fn ServiceDaemon.set_ip_check_interval(mut d: ServiceDaemon, interval: ScanInterval) needs { Clock } {
+    d.state.options.ip_check_interval = interval
+    d.state.next_check = next_scan(interval, now_ms())
+}
+
+pub fn ServiceDaemon.accept_unsolicited(mut d: ServiceDaemon, on: bool) { d.state.options.unsolicited = on }
+
+pub fn ServiceDaemon.include_apple_p2p(mut d: ServiceDaemon, on: bool) needs { Runtime } fails { Error } {
+    d.state.options.apple_p2p = on
+    rescan(mut d.state, true)?
+}
+
+pub fn ServiceDaemon.enable_interface(mut d: ServiceDaemon, kind: IfKind) needs { Runtime } fails { Error } {
+    d.state.rules.push(Rule { kind: kind.clone(), on: true })
+    rescan(mut d.state, true)?
+}
+
+pub fn ServiceDaemon.disable_interface(mut d: ServiceDaemon, kind: IfKind) needs { Runtime } fails { Error } {
+    d.state.rules.push(Rule { kind: kind.clone(), on: false })
+    rescan(mut d.state, true)?
+}
+
+pub fn ServiceDaemon.set_multicast_loop_v4(mut d: ServiceDaemon, on: bool) needs { Runtime } fails { Error } {
+    d.state.loop4 = on
+    for link in d.state.links {
+        if link.v4.is_some() { Transport.set_loop(descriptor(link.v4), false, on) catch { e => fail .Io(e) } }
+    }
+}
+
+pub fn ServiceDaemon.set_multicast_loop_v6(mut d: ServiceDaemon, on: bool) needs { Runtime } fails { Error } {
+    d.state.loop6 = on
+    for link in d.state.links {
+        if link.v6.is_some() { Transport.set_loop(descriptor(link.v6), true, on) catch { e => fail .Io(e) } }
+    }
+}

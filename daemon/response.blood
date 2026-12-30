@@ -1,5 +1,18 @@
 namespace mdns_sd
 
+priv struct Recent {
+    record: Record
+    sent: u64
+    v6: bool
+}
+
+priv struct Pending {
+    route: Route
+    packet: Packet
+    peer: std.sys.SocketAddr
+    due: u64
+}
+
 priv fn known(query: Packet, r: Record) -> bool {
     for answer in query.answers {
         if equivalent(answer, r) && answer.ttl.to_u64() * 2 >= r.ttl.to_u64() { return true }
@@ -118,4 +131,65 @@ priv fn legacy_reply(p: Packet) -> Packet fails { PacketError } {
         if !fits(out, 512)? { let _ = out.additional.pop() ?? fail .MalformedPacket; break }
     }
     out
+}
+
+priv fn unicast_reply(route: Route, legacy: bool, question: Question) -> bool {
+    match route {
+        .Direct => true
+        .MulticastOnly => false
+        .Group => legacy || question.unicast
+    }
+}
+
+priv fn respond(mut st: State, i: u64, query: Packet, peer: std.sys.SocketAddr, route: Route) needs { Runtime } fails { Error } {
+    let legacy = route != .MulticastOnly && peer.port() != st.options.port
+    let v6 = is_v6(peer.ip())
+    let index = st.links[i].iface.index
+    for unicast in [false, true] {
+        let q = Packet { id: query.id }
+        for question in query.questions {
+            if unicast_reply(route, legacy, question) == unicast { q.questions.push(question.clone()) }
+        }
+        if q.questions.is_empty() { continue }
+        q.answers = query.answers.clone()
+        let packet = Packet { response: true }
+        if legacy { packet.id = query.id; packet.questions = query.questions.clone() }
+        for item in st.links[i].services {
+            if !active(item) || !selected(item.info, st.links[i], v6) { continue }
+            let p = response(shared_host(st.links[i], item.info, v6, false), q, legacy)?
+            for r in move p.answers { if !packet.answers.contains(r) { packet.answers.push(move r) } }
+            for r in move p.additional { if !packet.additional.contains(r) { packet.additional.push(move r) } }
+        }
+        if packet.answers.is_empty() { continue }
+        let j = packet.additional.len()
+        while j > 0 {
+            j -= 1
+            if packet.answers.contains(packet.additional[j]) {
+                let _ = packet.additional.remove(j) ?? fail .Invariant
+            }
+        }
+        if !unicast {
+            let window: u64 = if query.authorities.is_empty() { 1000 } else { 250 }
+            let now = now_ms()
+            let before = packet.answers.len()
+            rate_limit(mut st.links[i].recent, mut packet.answers, v6, now, window)
+            st.metrics.suppressed += before - packet.answers.len()
+            if packet.answers.is_empty() { continue }
+            rate_limit(mut st.links[i].recent, mut packet.additional, v6, now, window)
+        }
+        if legacy { packet = legacy_reply(packet) catch { err => fail .Packet(err) } }
+        let dst = Destination { ipv4: !v6, ipv6: v6 }
+        if unicast { dst.peer = .Some(peer) }
+        let errors = st.metrics.send_errors
+        let sent = st.metrics.sent
+        send_packet(st.links[i], st.options.port, packet, dst, mut st.metrics)?
+        if errors != st.metrics.send_errors || sent == st.metrics.sent { continue }
+        if !unicast {
+            let now = now_ms()
+            remember(mut st.links[i].recent, packet.answers, v6, now)
+            remember(mut st.links[i].recent, packet.additional, v6, now)
+        }
+        st.metrics.responses += 1
+        report(mut st, .Respond(q.questions[0].name.clone(), index))
+    }
 }

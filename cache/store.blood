@@ -1,0 +1,85 @@
+namespace mdns_sd
+
+priv struct Entry {
+    record: Record
+    seen: u64
+    expires: u64
+    next_owner: Option<u64> = .None
+    refresh_at: u64
+}
+
+pub struct Cache {
+    priv entries: Vec<Entry> = []
+    priv owners: Map<u64, u64> = Map.new<u64, u64>()
+    priv watches: Vec<Watch> = []
+    priv events: Vec<ServiceEvent> = []
+}
+
+pub fn Cache.new() -> Cache { Cache {} }
+
+pub fn Cache.expire(mut c: Cache, now_ms: u64) {
+    let initial = c.entries.len()
+    let i = initial
+    while i > 0 {
+        i -= 1
+        if c.entries[i].expires <= now_ms { let _ = c.entries.remove(i) ?? return }
+    }
+    if initial != c.entries.len() { notify(mut c) }
+}
+
+priv fn entry(r: Record, now: u64) -> Entry {
+    let duration = r.ttl.to_u64() * 1000
+    let end = if duration > std.u64.MAX - now { std.u64.MAX } else { now + duration }
+    Entry { record: r.clone(), seen: now, expires: end, refresh_at: now + (end - now) * 4 / 5 }
+}
+
+priv fn store_record(mut entries: Vec<Entry>, r: Record, now: u64, mut changed: bool) {
+    if r.name.is_empty() || (r.kind() != PTR && r.kind() != TXT && r.kind() != SRV && r.kind() != A && r.kind() != AAAA) { return }
+    let updated = false
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        let old = entries[i].record
+        if old.kind() != r.kind() || !same(old.name, r.name) { continue }
+        if equivalent(old, r) {
+            if r.ttl == 0 {
+                let _ = entries.remove(i) ?? return
+                changed = true
+            } else {
+                // Preserve address order across refreshes.
+                let duration = r.ttl.to_u64() * 1000
+                let end = if duration > std.u64.MAX - now { std.u64.MAX } else { now + duration }
+                entries[i].record.ttl = r.ttl
+                entries[i].record.flush = r.flush
+                entries[i].seen = now
+                entries[i].expires = end
+                entries[i].refresh_at = now + (end - now) * 4 / 5
+                updated = true
+            }
+        } else if r.ttl > 0 && r.flush {
+            if r.kind() == SRV || r.kind() == TXT {
+                let _ = entries.remove(i) ?? return
+                changed = true
+            } else if now >= entries[i].seen && now - entries[i].seen >= 1000 &&
+                      entries[i].expires > now && entries[i].expires - now > 1000 {
+                // Give sibling addresses in the same RRset time to arrive.
+                entries[i].expires = now + 1000
+            }
+        }
+    }
+    if !updated && r.ttl > 0 && entries.len() < 4096 {
+        entries.push(entry(r, now))
+        changed = true
+    }
+}
+
+pub fn Cache.ingest(mut c: Cache, p: Packet, now_ms: u64) {
+    let changed = false
+    if p.response {
+        for r in p.answers { store_record(mut c.entries, r, now_ms, mut changed) }
+        for r in p.additional { store_record(mut c.entries, r, now_ms, mut changed) }
+    }
+    let size = c.entries.len()
+    c.expire(now_ms)
+    if changed && size == c.entries.len() { notify(mut c) }
+}

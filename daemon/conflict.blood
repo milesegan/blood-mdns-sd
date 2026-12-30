@@ -1,5 +1,11 @@
 namespace mdns_sd
 
+// Defense is per DNS owner and independent of the announcement schedule.
+priv struct Defense {
+    name: str
+    at: u64
+}
+
 // Increment the suffix on the first *unescaped* label. Truncate by UTF-8
 // boundary before escaping so the resulting wire label still fits 63 bytes.
 priv fn renamed(name: str, host: bool) -> str ensures { next => next != name } {

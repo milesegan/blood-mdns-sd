@@ -1,0 +1,224 @@
+namespace mdns_sd
+
+priv type ProbeCount = u8 where self >= 1 && self <= 3
+
+priv struct Publication {
+    info: Registration
+    original: str
+    host: str
+    next: u64
+    phase: Phase
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    Probing(ProbeCount)
+    Ready
+    Updating
+    Repeating
+    Established
+}
+
+priv fn active(p: Publication) -> bool {
+    match p.phase {
+        .Probing(_) => false
+        .Ready => false
+        .Updating => true
+        .Repeating => true
+        .Established => true
+    }
+}
+
+priv struct Withdrawal {
+    item: Publication
+    due: u64
+}
+
+pub fn ServiceDaemon.register(mut d: ServiceDaemon, info: Registration) needs { Runtime } fails { Error } {
+    if !local_name(info.hostname) || !valid_type(info.ty) || info.ty.split(".")[0].len() > d.state.max_name + 1 { fail .Name(.InvalidName) }
+    let instance = instance_name_unescaped(info.fullname)
+    let label = instance.replace("\\", "\\\\").replace(".", "\\.")
+    if instance.is_empty() || instance.len() > 63 || !same(info.fullname, "$label.${info.ty}") { fail .Name(.InvalidName) }
+    if !info.subtype.is_empty() && !same(primary_type(info.subtype) catch { e => fail .Name(e) }, info.ty) { fail .Name(.InvalidName) }
+    let s = info.clone()
+    let ann = s.announcement()?
+    let _ = ann.datagrams(8952) catch { err => fail .Packet(err) }
+    if s.requires_probe { let _ = probe_packet(s, ann).datagrams(8952) catch { err => fail .Packet(err) } }
+    for i in 0..d.state.registrations.len() {
+        if same(d.state.registrations[i].fullname, info.fullname) {
+            let _ = d.state.registrations.remove(i) ?? fail .Invariant
+            break
+        }
+    }
+    for i in 0..d.state.links.len() {
+        let previous: Option<Publication> = .None
+        for item in d.state.links[i].services {
+            if same(item.original, s.fullname) { previous = .Some(item.clone()); break }
+        }
+        install(mut d.state.links[i], s, now_ms())
+        if previous is .Some(old) {
+            goodbye(d.state.links[i], old, d.state.options.port, mut d.state.metrics)?
+        }
+    }
+    d.state.registrations.push(move s)
+}
+
+pub fn ServiceDaemon.unregister(mut d: ServiceDaemon, fullname: str) -> bool needs { Runtime } fails { Error } {
+    let removed = false
+    let name = fullname.clone()
+    for link in d.state.links {
+        for s in link.services { if same(s.info.fullname, fullname) { name = s.original.clone() } }
+    }
+    for original in d.state.registrations {
+        if same(original.fullname, fullname) { name = original.fullname.clone(); break }
+    }
+    for i in 0..d.state.registrations.len() {
+        if same(d.state.registrations[i].fullname, name) {
+            let _ = d.state.registrations.remove(i) ?? fail .Invariant
+            removed = true
+            break
+        }
+    }
+    for i in 0..d.state.links.len() {
+        for j in 0..d.state.links[i].services.len() {
+            if same(d.state.links[i].services[j].original, name) {
+                let s = d.state.links[i].services.remove(j) ?? fail .Invariant
+                goodbye(d.state.links[i], s, d.state.options.port, mut d.state.metrics)?
+                if active(s) {
+                    d.state.links[i].withdrawals.push(Withdrawal { item: move s, due: now_ms() + 120 })
+                }
+                break
+            }
+        }
+    }
+    removed
+}
+
+priv fn install(mut link: Link, s: Registration, now: u64) needs { Jitter } {
+    // A delayed goodbye must never remove a fresh registration of the same name.
+    let n = link.withdrawals.len()
+    while n > 0 {
+        n -= 1
+        if same(link.withdrawals[n].item.original, s.fullname) {
+            let _ = link.withdrawals.remove(n) ?? return
+        }
+    }
+    let info = localize(s, link)
+    let phase: Phase = if s.requires_probe { .Probing(3) } else { .Ready }
+    for i in 0..link.services.len() {
+        if same(link.services[i].original, s.fullname) {
+            let previous = link.services.remove(i) ?? return
+            info.fullname = previous.info.fullname.clone()
+            if same(previous.host, s.hostname) { info.hostname = previous.info.hostname.clone() }
+            if active(previous) && same(previous.host, s.hostname) { phase = .Updating }
+            break
+        }
+    }
+    if info.addresses.is_empty() { return }
+    for existing in link.services {
+        if same(existing.host, s.hostname) { info.hostname = existing.info.hostname.clone() }
+    }
+    let jitter = if phase is .Probing(_) { Jitter.sample() % 251 } else { 0 }
+    link.services.push(Publication { info: move info, original: s.fullname.clone(), host: s.hostname.clone(), phase: phase, next: now + jitter })
+}
+
+// A replacement retains its unique SRV/TXT records via cache flush. Withdraw
+// only obsolete PTRs and addresses without another owner on this transport.
+priv fn withdrawal_packet(link: Link, item: Publication, v6: bool) -> Packet fails { Error } {
+    let p = item.info.announcement(true)?
+    for other in link.services {
+        if !active(other) || !selected(other.info, link, v6) { continue }
+        let j = p.answers.len()
+        while j > 0 {
+            j -= 1
+            let r = p.answers[j]
+            let keep = false
+            if address(r) is .Some(ip) {
+                keep = same(other.info.hostname, r.name) && other.info.addresses.contains(ip)
+            } else if same(other.info.fullname, item.info.fullname) {
+                keep = r.kind() != PTR || same(r.name, other.info.ty) || same(r.name, other.info.subtype)
+            }
+            if keep { let _ = p.answers.remove(j) ?? fail .Invariant }
+        }
+    }
+    p
+}
+
+priv fn goodbye(link: Link, item: Publication, port: u16, mut metrics: Metrics) needs { Runtime } fails { Error } {
+    if !active(item) { return }
+    for v6 in [false, true] {
+        if !selected(item.info, link, v6) { continue }
+        let p = withdrawal_packet(link, item, v6)?
+        if !p.answers.is_empty() {
+            send_packet(link, port, p, Destination { ipv4: !v6, ipv6: v6 }, mut metrics)?
+        }
+    }
+}
+
+// A hostname owns one address RRset per link. Include its other publishers
+// so cache flushes and conflict detection see the complete set.
+priv fn shared_host(link: Link, info: Registration, v6: bool, probing: bool) -> Registration {
+    let result = info.clone()
+    for other in link.services {
+        if (!probing && !active(other)) || !selected(other.info, link, v6) ||
+           !same(other.info.hostname, info.hostname) { continue }
+        for ip in other.info.addresses {
+            if !result.addresses.contains(ip) { result.addresses.push(ip) }
+        }
+    }
+    result
+}
+
+priv fn probe_packet(info: Registration, ann: Packet) -> Packet {
+    let q = Packet { questions: [
+        Question { name: info.fullname.clone(), kind: ANY, unicast: true },
+        Question { name: info.hostname.clone(), kind: ANY, unicast: true }
+    ] }
+    for r in ann.answers {
+        if r.kind() == PTR { continue }
+        let copy = r.clone()
+        copy.flush = false
+        q.authorities.push(move copy)
+    }
+    q
+}
+
+priv fn publish(mut st: State, i: u64, j: u64, now: u64) needs { Runtime } fails { Error }
+    requires i < st.links.len() && j < st.links[i].services.len()
+{
+    let item = st.links[i].services[j]
+    let complete = false
+    for v6 in [false, true] {
+        if !selected(item.info, st.links[i], v6) { continue }
+        let info = shared_host(st.links[i], item.info, v6, item.phase is .Probing(_))
+        let ann = info.announcement()?
+        let p = if item.phase is .Probing(_) { probe_packet(info, ann) } else { move ann }
+        // Count a publication only when at least one selected family sent
+        // every fragment. A failed family must not stall a working one.
+        let before = st.metrics.sent
+        let errors = st.metrics.send_errors
+        send_packet(st.links[i], st.options.port, p, Destination { ipv4: !v6, ipv6: v6 }, mut st.metrics)?
+        if st.metrics.sent > before && st.metrics.send_errors == errors { complete = true }
+    }
+    if !complete {
+        st.links[i].services[j].next = now + 1000
+        if st.metrics.last_send_error is .Some(err) { report(mut st, .Error(.Io(err))) }
+        return
+    }
+    let info = item.info
+    if item.phase is .Probing(n) {
+        st.metrics.probes += 1
+        st.links[i].services[j].phase = if n == 1 { .Ready } else { .Probing(ProbeCount(n - 1)) }
+        st.links[i].services[j].next = now + 250
+    } else {
+        st.metrics.announcements += 1
+        let ttl = if info.host_ttl < info.other_ttl { info.host_ttl } else { info.other_ttl }
+        let first = item.phase == .Ready || item.phase == .Updating
+        let delay: u64 = if first { 1000 } else { ttl.to_u64() * 800 }
+        let name = info.fullname.clone()
+        st.links[i].services[j].phase = if first { .Repeating } else { .Established }
+        st.links[i].services[j].next = now + delay
+        let index = st.links[i].iface.index
+        report(mut st, .Announce(move name, index))
+    }
+}

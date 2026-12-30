@@ -1,0 +1,76 @@
+namespace mdns_sd
+
+@derive(Eq, Show)
+pub enum TxtValue {
+    Flag
+    Value(Vec<u8>)
+}
+
+@derive(Eq, Show)
+pub struct TxtProperty {
+    pub key: str
+    pub value: TxtValue = .Flag
+}
+
+pub fn TxtProperty.text(key: str, value: str) -> TxtProperty {
+    TxtProperty { key: key.clone(), value: .Value(std.bytes.of_str(value)) }
+}
+
+pub fn TxtProperty.as_text(p: TxtProperty) -> Option<str> {
+    let .Value(v) = p.value else { return .None }
+    .Some(std.text.from_utf8(v) ?? return .None)
+}
+
+priv fn valid_key(k: str) -> bool {
+    for i in 0..k.len() {
+        let c = k.byte(i)
+        if c < 32 || c > 126 || c == 61 { return false }
+    }
+    !k.is_empty()
+}
+
+pub fn encode_txt(props: [TxtProperty]) -> Vec<u8> fails { ConfigError } {
+    let b = std.bytes.Bytes.new()
+    for p in props {
+        if !valid_key(p.key) { fail .InvalidProperty }
+        let n = p.key.len()
+        if p.value is .Value(v) { n += v.len() + 1 }
+        if n > 255 { fail .InvalidProperty }
+        b.push_byte(n.to_u8())
+        b.push_str(p.key)
+        if p.value is .Value(v) {
+            b.push_byte(61)
+            b.push_bytes(v)
+        }
+    }
+    if b.is_empty() { b.push_byte(0) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_txt(data: [u8]) -> Vec<TxtProperty> fails { PacketError } {
+    let props: Vec<TxtProperty> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let end = i + 1 + data[i].to_u64()
+        if end > data.len() { fail .MalformedPacket }
+        i += 1
+        let j = i
+        while j < end && data[j] != 61 { j += 1 }
+        let key = std.text.from_utf8_slice(data[i..j]) ?? ""
+        i = end
+        if !valid_key(key) { continue }
+        let duplicate = false
+        for p in props {
+            if same(p.key, key) { duplicate = true }
+        }
+        if duplicate { continue }
+        let prop = TxtProperty { key: move key }
+        if j < end {
+            let bytes: Vec<u8> = []
+            for k in (j + 1)..end { bytes.push(data[k]) }
+            prop.value = .Value(move bytes)
+        }
+        props.push(move prop)
+    }
+    props
+}

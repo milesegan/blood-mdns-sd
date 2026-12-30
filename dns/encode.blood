@@ -1,0 +1,132 @@
+namespace mdns_sd
+
+priv fn write_name(mut b: std.bytes.Bytes, name: str) fails { NameError } {
+    let label = std.bytes.Bytes.new()
+    encode_name(mut b, mut label, name)?
+}
+
+priv fn encode_name(mut b: std.bytes.Bytes, mut label: std.bytes.Bytes, name: str) fails { NameError } {
+    if name.is_empty() { b.push_byte(0); return }
+    if !name.ends_with(".") { fail .InvalidName }
+    let start = b.len()
+    label.clear()
+    let escape = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if escape {
+            if c != 46 && c != 92 { fail .InvalidName }
+            label.push_byte(c)
+            escape = false
+        } else if c == 92 {
+            escape = true
+        } else if c == 46 {
+            if label.is_empty() || label.len() > 63 { fail .InvalidName }
+            let n = LabelLength(label.len().to_u8())
+            b.push_byte(n + 0)
+            b.push_bytes(label.view_of())
+            label.clear()
+        } else { label.push_byte(c) }
+    }
+    if !label.is_empty() || b.len() - start > 254 { fail .InvalidName }
+    b.push_byte(0)
+}
+
+// Scratch storage is reused across questions, owners and RDATA in a packet.
+priv struct Compression {
+    offsets: Map<str, u16> = Map.new<str, u16>()
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    label: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// Offsets are relative to this message. Only index actual label starts,
+// including those after an escaped dot in an instance name.
+priv fn compressed(mut b: std.bytes.Bytes, mut names: Compression, name: str) fails { PacketError } {
+    if names.offsets.lookup(name) is .Some(offset) {
+        b.push_u16_be(49152 + offset)
+        return
+    }
+    names.raw.clear()
+    encode_name(mut names.raw, mut names.label, name) ?? fail .InvalidOwner
+    let data = names.raw.view_of()
+    let pos: u64 = 0
+    let start: u64 = 0
+    while pos < data.len() && data[pos] != 0 {
+        let suffix = name[start..name.len()]
+        if names.offsets.lookup(suffix) is .Some(offset) {
+            b.push_u16_be(49152 + offset)
+            return
+        }
+        if b.len() < 16384 { names.offsets.insert(suffix.clone(), b.len().to_u16()) }
+        let end = pos + 1 + data[pos].to_u64()
+        b.push_bytes(data[pos..end])
+        pos = end
+        while start < name.len() {
+            let c = name.byte(start)
+            start += 1
+            if c == 46 { break }
+            if c == 92 { start += 1 }
+        }
+    }
+    b.push_byte(0)
+}
+
+priv fn write_data(mut b: std.bytes.Bytes, mut names: Compression, r: Record) fails { PacketError } {
+    match r.data {
+        .Address(ip) => match ip {
+            .V4(v) => b.push_u32_be(v.bits())
+            .V6(v) => b.push_bytes(v.octets())
+        }
+        .Ptr(name) => compressed(mut b, mut names, name)?
+        .Cname(name) => compressed(mut b, mut names, name)?
+        .Srv(s) => {
+            b.push_u16_be(s.priority)
+            b.push_u16_be(s.weight)
+            b.push_u16_be(s.port)
+            compressed(mut b, mut names, s.target)?
+        }
+        .Nsec(name, bits) => {
+            compressed(mut b, mut names, name)?
+            b.push_bytes(bits)
+        }
+        .Txt(raw) => b.push_bytes(raw)
+        .Hinfo(raw) => b.push_bytes(raw)
+        .Svcb(raw) => b.push_bytes(raw)
+        .Https(raw) => b.push_bytes(raw)
+    }
+}
+
+priv fn write_record(mut b: std.bytes.Bytes, mut names: Compression, r: Record) fails { PacketError } {
+    compressed(mut b, mut names, r.name)?
+    b.push_u16_be(r.kind())
+    b.push_u16_be(if r.flush { 32769 } else { 1 })
+    b.push_u32_be(r.ttl)
+    let at = b.len()
+    b.push_u16_be(0)
+    write_data(mut b, mut names, r)?
+    let n = b.len() - at - 2
+    if n > 65535 { fail .TooLarge }
+    b.put_u16_be(at, n.to_u16())
+}
+
+pub fn Packet.encode(p: Packet) -> Vec<u8> fails { PacketError } ensures { bytes => bytes.len() >= 12 && bytes.len() <= 9000 } {
+    let b = std.bytes.Bytes.new()
+    let names = Compression {}
+    b.push_u16_be(p.id)
+    let flags: u16 = if p.response { 33792 } else { 0 }
+    if p.truncated { flags += 512 }
+    b.push_u16_be(flags)
+    for count in [p.questions.len(), p.answers.len(), p.authorities.len(), p.additional.len()] {
+        if count > 65535 { fail .TooLarge }
+        b.push_u16_be(count.to_u16())
+    }
+    for q in p.questions {
+        compressed(mut b, mut names, q.name)?
+        b.push_u16_be(q.kind)
+        b.push_u16_be(if q.unicast { 32769 } else { 1 })
+    }
+    for r in p.answers { write_record(mut b, mut names, r)? }
+    for r in p.authorities { write_record(mut b, mut names, r)? }
+    for r in p.additional { write_record(mut b, mut names, r)? }
+    if b.len() > 9000 { fail .TooLarge }
+    std.bytes.Bytes.into_vec(move b)
+}

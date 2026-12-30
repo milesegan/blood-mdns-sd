@@ -1,0 +1,116 @@
+namespace mdns_sd
+
+pub const A: u16 = 1
+pub const CNAME: u16 = 5
+pub const HINFO: u16 = 13
+pub const NSEC: u16 = 47
+pub const SVCB: u16 = 64
+pub const HTTPS: u16 = 65
+pub const PTR: u16 = 12
+pub const TXT: u16 = 16
+pub const AAAA: u16 = 28
+pub const SRV: u16 = 33
+pub const ANY: u16 = 255
+
+@derive(Eq, Show)
+pub struct Question {
+    pub name: str
+    pub kind: u16 = PTR
+    pub unicast: bool = false
+}
+
+@derive(Eq, Show)
+pub struct SrvData {
+    pub target: str
+    pub port: u16
+    pub priority: u16 = 0
+    pub weight: u16 = 0
+}
+
+@derive(Eq, Show)
+pub enum RecordData {
+    Address(std.sys.IpAddr)
+    Ptr(str)
+    Cname(str)
+    Srv(SrvData)
+    Txt(Vec<u8>)
+    Nsec(str, Vec<u8>)
+    Hinfo(Vec<u8>)
+    Svcb(Vec<u8>)
+    Https(Vec<u8>)
+}
+
+@derive(Eq, Show)
+pub struct Record {
+    pub name: str
+    pub ttl: u32
+    pub flush: bool = false
+    pub data: RecordData
+}
+
+pub fn Record.kind(r: Record) -> u16 {
+    match r.data {
+        .Address(ip) => if is_v6(ip) { AAAA } else { A }
+        .Ptr(_) => PTR
+        .Cname(_) => CNAME
+        .Srv(_) => SRV
+        .Txt(_) => TXT
+        .Nsec(_, _) => NSEC
+        .Hinfo(_) => HINFO
+        .Svcb(_) => SVCB
+        .Https(_) => HTTPS
+    }
+}
+
+priv fn target(r: Record) -> view str {
+    match r.data {
+        .Ptr(name) => name
+        .Cname(name) => name
+        .Srv(s) => s.target
+        .Nsec(name, _) => name
+        _ => ""
+    }
+}
+
+@derive(Eq, Show)
+pub struct Packet {
+    pub id: u16 = 0
+    pub response: bool = false
+    pub truncated: bool = false
+    pub questions: Vec<Question> = []
+    pub answers: Vec<Record> = []
+    pub authorities: Vec<Record> = []
+    pub additional: Vec<Record> = []
+}
+
+priv fn equivalent(a: Record, b: Record) -> bool {
+    if !same(a.name, b.name) { return false }
+    if a.data is .Srv(x) {
+        let .Srv(y) = b.data else { return false }
+        return x.port == y.port && x.priority == y.priority && x.weight == y.weight && same(x.target, y.target)
+    }
+    if a.data is .Ptr(x) {
+        let .Ptr(y) = b.data else { return false }
+        return same(x, y)
+    }
+    if a.data is .Cname(x) {
+        let .Cname(y) = b.data else { return false }
+        return same(x, y)
+    }
+    a.data == b.data
+}
+
+priv fn address(r: Record) -> Option<std.sys.IpAddr> {
+    if r.data is .Address(ip) { return .Some(ip) }
+    .None
+}
+
+priv fn parse_ip(d: [u8], v6: bool) -> Option<std.sys.IpAddr> {
+    if !v6 && d.len() == 4 {
+        return .Some(.V4(std.sys.Ipv4Addr.from_octets([d[0], d[1], d[2], d[3]])))
+    }
+    if v6 && d.len() == 16 {
+        return .Some(.V6(std.sys.Ipv6Addr.from_octets([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]])))
+    }
+    .None
+}

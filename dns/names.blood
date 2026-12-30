@@ -1,0 +1,97 @@
+namespace mdns_sd
+
+pub const META: str = "_services._dns-sd._udp.local."
+
+priv type LabelLength = u8 where self >= 1 && self <= 63
+
+priv fn same(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+priv fn local_name(name: str) -> bool {
+    if name.len() <= 7 || !name.is_char_boundary(name.len() - 7) || !same(name[name.len() - 7..name.len()], ".local.") { return false }
+    let i = name.len() - 7
+    while i > 0 && name.byte(i - 1) == 92 { i -= 1 }
+    (name.len() - 7 - i) % 2 == 0
+}
+
+priv fn valid_type(ty: str) -> bool {
+    let parts = ty.split(".")
+    if parts.len() != 4 || !parts[3].is_empty() || !same(parts[2], "local") { return false }
+    if !same(parts[1], "_tcp") && !same(parts[1], "_udp") { return false }
+    let s = parts[0]
+    if !s.starts_with("_") || s.len() < 2 || s.len() > 31 || s.ends_with("-") || s.contains("--") || s.starts_with("_-") { return false }
+    let letter = false
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { letter = true }
+        else if c != 45 && (c < 48 || c > 57) { return false }
+    }
+    letter
+}
+
+// The _sub label is case-insensitive like the rest of a DNS name.
+// Return the offset into the original spelling, preserving the service type.
+priv fn subtype_offset(name: str) -> u64 {
+    for i in 0..name.len() {
+        if name.byte(i) != 46 { continue }
+        if i + 6 <= name.len() && name.is_char_boundary(i + 6) && same(name[i..i + 6], "._sub.") {
+            return i + 6
+        }
+        break
+    }
+    0
+}
+
+priv fn primary_type(ty: str) -> str fails { NameError } {
+    let start = subtype_offset(ty)
+    if start > 0 && (!ty.starts_with("_") || start < 8 || ty.byte(start - 7) == 92) { fail .InvalidName }
+    let primary = ty[start..ty.len()]
+    if !valid_type(primary) { fail .InvalidName }
+    primary.clone()
+}
+
+pub struct ServiceType { priv primary: str, priv subtype: str }
+pub struct Hostname { priv name: str }
+pub struct InstanceName { priv escaped: str }
+
+pub fn ServiceType.parse(name: str) -> ServiceType fails { NameError } {
+    let primary = primary_type(name)?
+    let b = std.bytes.Bytes.new()
+    write_name(mut b, name)?
+    let sub = if same(primary, name) { "" } else { name.clone() }
+    ServiceType { primary: move primary, subtype: move sub }
+}
+
+pub fn Hostname.parse(name: str) -> Hostname fails { NameError } {
+    let host = if name.ends_with(".local.local.") { name[0..name.len() - 6].clone() } else { name.clone() }
+    if !local_name(host) { fail .InvalidName }
+    let b = std.bytes.Bytes.new()
+    write_name(mut b, host)?
+    Hostname { name: move host }
+}
+
+pub fn InstanceName.parse(name: str) -> InstanceName fails { NameError } {
+    if name.is_empty() || name.len() > 63 { fail .InvalidName }
+    InstanceName { escaped: name.replace("\\", "\\\\").replace(".", "\\.") }
+}
+
+pub fn ServiceType.subtype(t: ServiceType) -> view str { t.subtype }
+pub fn ServiceType.primary(t: ServiceType) -> view str { t.primary }
+pub fn Hostname.name(h: Hostname) -> view str { h.name }
+pub fn InstanceName.escaped(n: InstanceName) -> view str { n.escaped }
+
+pub fn instance_name_unescaped(fullname: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < fullname.len() {
+        if fullname.byte(i) == 46 { break }
+        if fullname.byte(i) == 92 && i + 1 < fullname.len() {
+            let next = fullname.byte(i + 1)
+            if next == 46 || next == 92 { i += 1 }
+        }
+        b.push_byte(fullname.byte(i))
+        i += 1
+    }
+    b.to_str() ?? ""
+}

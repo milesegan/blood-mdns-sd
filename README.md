@@ -1,6 +1,6 @@
 # mdns_sd
 
-Multicast DNS and DNS-based service discovery in Blood for macOS and Linux. Based on [keepsimple1/mdns-sd 0.23.1](https://github.com/keepsimple1/mdns-sd/tree/3edd134). The [platform bindings](platform.blood) and [destination parser](recvmsg.blood) use direct FFI. Building the package requires Blood 0.0.26 and a compatible Clang.
+Multicast DNS and DNS-based service discovery in Blood for macOS and Linux. Based on [keepsimple1/mdns-sd 0.23.1](https://github.com/keepsimple1/mdns-sd/tree/3edd134). The [platform bindings](network/platform.blood) and [destination parser](network/recvmsg.blood) use direct FFI. Building the package requires Blood 0.0.26 and a compatible Clang.
 
 ## Add the package
 
@@ -80,7 +80,7 @@ Background methods enqueue commands. A full 64-entry queue raises `ChannelError.
 
 | Previous API | Current API |
 | --- | --- |
-| Positional `ServiceInfo.new` | `Registration.new` with labelled fields from [RegistrationOptions](lib.blood) |
+| Positional `ServiceInfo.new` | `Registration.new` with labelled fields from [RegistrationOptions](service.blood) |
 | Mutable publication data in discovery results | `ResolvedService` with service type, instance full name, hostname, port, addresses, properties and TTLs |
 | Comma-separated address strings | `.Auto` by default, `.Explicit(ips)` for a nonempty list of IP addresses, or `.Combined(ips)` to include automatic addresses |
 | `register(info, false)` | Set `probe: false` when creating the registration |
@@ -88,18 +88,18 @@ Background methods enqueue commands. A full 64-entry queue raises `ChannelError.
 | Index zero or a fixed index | `interface_index: .None` or `.Some(index)` |
 | Zero scan interval | `ip_check_interval: .Disabled` or `.Every(seconds)`, defaulting to five seconds |
 | Zero hostname timeout | `resolve_hostname(name, .Forever)` or `.After(milliseconds)` |
-| `poll_scoped`, unscoped `poll`, nested notifications | `poll` and `recv` both deliver [Event](daemon.blood). Discovery events carry the link index, including the zone for IPv6 link-local addresses |
+| `poll_scoped`, unscoped `poll`, nested notifications | `poll` and `recv` both deliver [Event](daemon/events.blood). Discovery events carry the link index, including the zone for IPv6 link-local addresses |
 | Public command queue | Call methods such as `client.browse`, `client.register`, `client.request_status` and `client.request_metrics` |
 | Separate monitor drain | Enable `monitor()` and read `.Monitor` in the event stream. Use `monitor(false)` to disable it |
 | Nested optional TXT bytes | `property(key)` returns a borrowed property or `.None`. Its value is `.Flag` or `.Value(bytes)`. Empty bytes remain distinct. `as_text()` returns an option for UTF-8 text |
-| Mutable record kind and payload fields | Match `Record.data` on [RecordData](wire.blood). `record.kind()` derives the DNS type |
+| Mutable record kind and payload fields | Match `Record.data` on [RecordData](dns/records.blood). `record.kind()` derives the DNS type |
 | `provide { mdns_sd.Multicast }` | `provide { mdns_sd.Live }` with `needs { mdns_sd.Runtime }` on helpers that drive a daemon |
 
 ## Validation and failures
 
 Use `RegistrationTtl.check(n)` for dynamic TTLs. It returns an option and accepts 10 through 2147483647 seconds. Wire TTLs remain unrestricted unsigned 32-bit values so a goodbye can carry zero. `PacketLimit.check(n)` accepts 512 through 8952 bytes, `ServiceNameLimit.check(n)` accepts up to 30, and `ScanSeconds.check(n)` requires a positive interval. Direct refinement constructors trap on invalid values.
 
-Name validation raises `NameError`, invalid registration options raise `ConfigError`, and the codec raises `PacketError`. Network errors include the operation and OS error code when available. Daemon and asynchronous failures use the [Error](lib.blood) enum. Check `status()` for active families and `get_metrics()` for malformed packets, suppression, send failures and the last send error.
+Name validation raises `NameError`, invalid registration options raise `ConfigError`, and the codec raises `PacketError`. Network errors include the operation and OS error code when available. Daemon and asynchronous failures use the [Error](errors.blood) enum. Check `status()` for active families and `get_metrics()` for malformed packets, suppression, send failures and the last send error.
 
 ## Discovery and transport
 
@@ -109,10 +109,20 @@ Name validation raises `NameError`, invalid registration options raise `ConfigEr
 - Each link owns optional linear IPv4 and IPv6 sockets and a separate cache. Darwin uses bound-interface socket options. Linux uses `SO_BINDTODEVICE`. Restricted device binding or disabled multicast can prevent a family from opening.
 - The direct bindings target little-endian 64-bit Darwin and Linux. The transport reads packet destinations through `recvmsg`. Only traffic addressed to `224.0.0.251` or `ff02::fb` can be accepted from another subnet on the same link. Replies to off-prefix queries stay multicast. Direct traffic must target a local address and come from an on-link source. Missing or truncated destination metadata causes a drop.
 - `Packet.datagrams` enforces a strict limit at record boundaries. The daemon defaults to 1452 bytes. Single oversized records may use up to 8952 bytes on IPv6 or 8972 on IPv4. Classic legacy replies use a single 512-byte datagram.
-- The standalone [Cache](cache.blood) uses monotonic millisecond timestamps. Its link-independent `ServiceEvent` values are converted to scoped daemon events when the daemon owns the cache.
+- The standalone [Cache](cache/store.blood) uses monotonic millisecond timestamps. Its link-independent `ServiceEvent` values are converted to scoped daemon events when the daemon owns the cache.
 
 ## Development
 
-Run `blood check`, `blood lint`, `blood test`, `blood test --engine native` and `blood bench`. The [live checks](examples/smoke.md) exercise actual multicast and background tasks. The [simulation tests](simulation_tests.blood) replace the [runtime services](runtime.blood) with a manual clock, fixed jitter, synthetic interfaces and an in-memory transport. [Budget tests](budget_tests.blood) and [destination tests](destination_tests.blood) enforce allocation, copy and step limits on specific fixtures.
+All source folders share the `mdns_sd` namespace. Start with [service registration](service.blood), [errors](errors.blood) or [runtime services](runtime.blood) at the package root.
+
+| Folder | Responsibilities |
+| --- | --- |
+| [dns/](dns/) | Names, TXT properties, records, packet encoding and decoding, datagram sizing |
+| [cache/](cache/) | Record storage and expiry, lookup, watches and refresh queries |
+| [daemon/](daemon/) | Lifecycle, link management, discovery, publication, conflict handling and background work |
+| [network/](network/) | Interface selection, packet routing, socket bindings and receive metadata |
+| [tests/](tests/) | Shared fixtures, tests grouped by behavior, simulations and performance budgets |
+
+Run `blood check`, `blood lint`, `blood test`, `blood test --engine native` and `blood bench`. The [live checks](examples/smoke.md) exercise actual multicast and background tasks. The [simulation tests](tests/simulation_tests.blood) replace the runtime services with a manual clock, fixed jitter, synthetic interfaces and an in-memory transport. [Budget tests](tests/budget_tests.blood) and [destination tests](tests/destination_tests.blood) enforce allocation, copy and step limits on specific fixtures.
 
 Distributed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
