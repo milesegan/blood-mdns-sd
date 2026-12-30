@@ -25,7 +25,7 @@ priv fn split_packet(p: Packet, limit: u64, absolute: u64) -> Vec<Vec<u8>> fails
     let single = p.encode() catch { PacketError.TooLarge => [], _ => ? }
     if !single.is_empty() && single.len() <= limit { return [move single] }
     let out: Vec<Vec<u8>> = []
-    let base = Packet { response: p.response, id: p.id }
+    let base = Packet { response: p.response, id: p.id, truncated: p.truncated }
     let part = base.clone()
     for q in p.questions {
         part.questions.push(q.clone())

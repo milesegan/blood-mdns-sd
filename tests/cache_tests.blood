@@ -236,3 +236,27 @@ test "a folded subtype marker cannot hide live subtype records" {
     let .ServiceResolved(info) = events[2] else { assert false; return }
     assert info.live_subtypes == [p.answers[1].name.clone()]
 }
+
+test "expired entries free capacity before a new response is stored" {
+    let c = Cache.new()
+    let stale = Record { name: "old.local.", data: .Txt([0]), ttl: 1 }
+    for _ in 0..4096 { c.entries.push(entry(stale, 0)) }
+    let fresh = Record { name: "new.local.", data: .Txt([0]), ttl: 60 }
+    c.ingest(Packet { response: true, answers: [fresh.clone()] }, 1000)
+    assert c.entries.len() == 1
+    assert c.entries[0].record == fresh
+    assert c.owners.lookup(owner_key(fresh.name)) == .Some(0)
+}
+
+test "renewing addresses at expiry emits no removal or rediscovery" {
+    let c = Cache.new()
+    let s = sample()?
+    let p = s.announcement()?
+    c.watch(s.hostname, .Hostname)?
+    c.ingest(p, 0)
+    assert c.drain().len() == 2
+    c.ingest(p, 120000)
+    assert c.drain().is_empty()
+    c.expire(240000)
+    assert c.drain() == [ServiceEvent.AddressesRemoved(s.hostname.clone(), s.addresses.clone())]
+}

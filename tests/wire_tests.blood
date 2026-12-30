@@ -101,3 +101,13 @@ test "alias and host info records round trip" {
     ] }
     assert Packet.decode(p.encode()?)? == p
 }
+
+test "splitting a truncated query preserves the continuation on its last datagram" {
+    let p = Packet { truncated: true, questions: [Question { name: "_http._tcp.local." }] }
+    for i in 0..8 {
+        p.answers.push(Record { name: "_http._tcp.local.", data: .Ptr("Test $i._http._tcp.local."), ttl: 2400 })
+    }
+    let parts = p.datagrams(100)?
+    assert parts.len() > 1
+    for bytes in parts { assert Packet.decode(bytes)?.truncated }
+}

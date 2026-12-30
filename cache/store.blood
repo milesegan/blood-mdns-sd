@@ -17,14 +17,18 @@ pub struct Cache {
 
 pub fn Cache.new() -> Cache { Cache {} }
 
-pub fn Cache.expire(mut c: Cache, now_ms: u64) {
+priv fn remove_expired(mut c: Cache, now_ms: u64) -> bool {
     let initial = c.entries.len()
     let i = initial
     while i > 0 {
         i -= 1
-        if c.entries[i].expires <= now_ms { let _ = c.entries.remove(i) ?? return }
+        if c.entries[i].expires <= now_ms { let _ = c.entries.remove(i) ?? return false }
     }
-    if initial != c.entries.len() { notify(mut c) }
+    initial != c.entries.len()
+}
+
+pub fn Cache.expire(mut c: Cache, now_ms: u64) {
+    if remove_expired(mut c, now_ms) { notify(mut c) }
 }
 
 priv fn entry(r: Record, now: u64) -> Entry {
@@ -74,12 +78,12 @@ priv fn store_record(mut entries: Vec<Entry>, r: Record, now: u64, mut changed: 
 }
 
 pub fn Cache.ingest(mut c: Cache, p: Packet, now_ms: u64) {
-    let changed = false
+    // Reclaim slots first, then refresh the index and watches once so a
+    // renewal at expiry never emits a transient removal.
+    let changed = remove_expired(mut c, now_ms)
     if p.response {
         for r in p.answers { store_record(mut c.entries, r, now_ms, mut changed) }
         for r in p.additional { store_record(mut c.entries, r, now_ms, mut changed) }
     }
-    let size = c.entries.len()
-    c.expire(now_ms)
-    if changed && size == c.entries.len() { notify(mut c) }
+    if changed { notify(mut c) }
 }
