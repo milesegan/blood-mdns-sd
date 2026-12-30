@@ -1,0 +1,118 @@
+namespace mdns_sd
+
+priv fn known(query: Packet, r: Record) -> bool {
+    for answer in query.answers {
+        if equivalent(answer, r) && answer.ttl.to_u64() * 2 >= r.ttl.to_u64() { return true }
+    }
+    false
+}
+
+priv fn response(s: ServiceInfo, query: Packet, legacy: bool) -> Packet fails { Error } {
+    let p = Packet { response: true }
+    if legacy {
+        p.id = query.id
+        p.questions = query.questions.clone()
+    }
+    let records = s.announcement()?.answers
+    let v4 = false
+    let v6 = false
+    for r in records {
+        if r.kind == A { v4 = true }
+        if r.kind == AAAA { v6 = true }
+    }
+    for q in query.questions {
+        if same(q.name, s.hostname) && ((q.kind == A && !v4) || (q.kind == AAAA && !v6) ||
+            q.kind == SVCB || q.kind == HTTPS) {
+            // RFC 6762 §6.1, bitmap window zero. A is bit 1, AAAA is bit 28.
+            let bits: Vec<u8> = if v6 { [0,4,0,0,0,8] } else { [0,1,0] }
+            if v4 { bits[2] = 64 }
+            let negative = Record { name: s.hostname.clone(), target: s.hostname.clone(),
+                ttl: s.host_ttl, flush: true, kind: NSEC, data: move bits }
+            if !known(query, negative) && !p.answers.contains(negative) { p.answers.push(move negative) }
+        }
+        if same(q.name, META) && (q.kind == PTR || q.kind == ANY) {
+            let meta = Record { name: META, kind: PTR, target: s.ty.clone(), ttl: s.other_ttl }
+            if !known(query, meta) { p.answers.push(move meta) }
+        }
+        for r in records {
+            if same(q.name, r.name) && (q.kind == r.kind || q.kind == ANY) && !known(query, r) && !p.answers.contains(r) {
+                p.answers.push(r.clone())
+            }
+        }
+    }
+    let details = false
+    for r in p.answers {
+        if (r.kind == PTR && !same(r.name, META)) || r.kind == SRV || r.kind == TXT { details = true }
+    }
+    if details {
+        for r in records {
+            if r.kind != PTR && !p.answers.contains(r) && !known(query, r) { p.additional.push(r.clone()) }
+        }
+    }
+    if legacy {
+        for i in 0..p.answers.len() {
+            p.answers[i].flush = false
+            if p.answers[i].ttl > 10 { p.answers[i].ttl = 10 }
+        }
+        for i in 0..p.additional.len() {
+            p.additional[i].flush = false
+            if p.additional[i].ttl > 10 { p.additional[i].ttl = 10 }
+        }
+    }
+    p
+}
+
+
+priv fn shared_question(link: Link, p: Packet) -> bool {
+    if !p.authorities.is_empty() { return false }
+    for q in p.questions {
+        if q.unicast || (q.kind != PTR && q.kind != ANY) { continue }
+        for item in link.services {
+            if item.announced && (same(q.name, META) || same(q.name, item.info.ty) ||
+                (!item.info.subtype.is_empty() && same(q.name, item.info.subtype))) { return true }
+        }
+    }
+    false
+}
+
+// A probe defense has a shorter window. Keep the full second of history
+// for ordinary multicast questions, separately by link and transport family.
+priv fn rate_limit(mut recent: Vec<Recent>, mut records: Vec<Record>, v6: bool, now: u64, window: u64) {
+    let i = recent.len()
+    while i > 0 {
+        i -= 1
+        if recent[i].sent + 1000 <= now { let _ = recent.remove(i) ?? return }
+    }
+    let j = records.len()
+    while j > 0 {
+        j -= 1
+        let duplicate = for item in recent {
+            if item.v6 == v6 && item.sent + window > now && equivalent(item.record, records[j]) {
+                break true
+            }
+        } else { false }
+        if duplicate { let _ = records.remove(j) ?? return }
+        else { recent.push(Recent { record: records[j].clone(), v6: v6, sent: now }) }
+    }
+}
+
+// Classic DNS clients have a 512-byte UDP budget. Keep the question section
+// intact when possible and signal truncation if a required answer won't fit.
+priv fn legacy_reply(p: Packet) -> Packet fails { Error } {
+    if fits(p, 512)? { return p.clone() }
+    let out = Packet { id: p.id, response: true, questions: p.questions.clone() }
+    if !fits(out, 512)? { return Packet { id: p.id, response: true, truncated: true } }
+    for r in p.answers {
+        out.answers.push(r.clone())
+        if !fits(out, 512)? {
+            let _ = out.answers.pop() ?? fail .Network
+            out.truncated = true
+            return out
+        }
+    }
+    for r in p.additional {
+        out.additional.push(r.clone())
+        if !fits(out, 512)? { let _ = out.additional.pop() ?? fail .Network; break }
+    }
+    out
+}

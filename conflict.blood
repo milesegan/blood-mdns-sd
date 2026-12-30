@@ -1,0 +1,144 @@
+namespace mdns_sd
+
+// Increment the suffix on the first *unescaped* label. Truncate by UTF-8
+// boundary before escaping so the resulting wire label still fits 63 bytes.
+priv fn renamed(name: str, host: bool) -> str {
+    let label = instance_name_unescaped(name)
+    let escaped = label.replace("\\", "\\\\").replace(".", "\\.")
+    let rest = name[escaped.len()..name.len()].clone()
+    let base = label.clone()
+    let number: u64 = 2
+    let last = label.len()
+    if !host && label.ends_with(")") { last -= 1 }
+    let pos = last
+    while pos > 0 && label.byte(pos - 1) >= 48 && label.byte(pos - 1) <= 57 { pos -= 1 }
+    let suffix = if host { "-" } else { " (" }
+    if pos < last && label[0..pos].ends_with(suffix) && (host || label.ends_with(")")) {
+        let previous = std.num.parse_u64(label[pos..last]) ?? 1
+        if previous < std.u64.MAX { number = previous + 1 }
+        base = label[0..pos - suffix.len()].clone()
+    }
+    let ending = if host { "-$number" } else { " ($number)" }
+    let max_label: u64 = 63
+    if rest.len() > 190 {
+        let tail = std.bytes.Bytes.new()
+        write_name(mut tail, rest[1..rest.len()]) ?? return "$ending.local."
+        if tail.len() > 191 { max_label = 254 - tail.len() }
+        // A deeply nested hostname may leave no space even for the suffix.
+        if max_label <= ending.len() { rest = ".local."; max_label = 63 }
+    }
+    if base.len() + ending.len() > max_label {
+        base = base[0..base.floor_char_boundary(max_label - ending.len())].clone()
+    }
+    let prefix = base.replace("\\", "\\\\").replace(".", "\\.")
+    "$prefix$ending$rest"
+}
+
+priv fn compare_bytes(a: Vec<u8>, b: Vec<u8>) -> Ordering {
+    for i in 0..a.len() {
+        if i >= b.len() || a[i] > b[i] { return .Greater }
+        if a[i] < b[i] { return .Less }
+    }
+    if a.len() < b.len() { return .Less }
+    .Equal
+}
+
+// All supported records are class IN. Compare RR type and uncompressed
+// RDATA in network byte order, without TTL, name or cache-flush bit.
+priv fn proposals(records: [Record], name: str) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    for r in records {
+        if !same(r.name, name) || r.kind == PTR || r.ttl == 0 { continue }
+        let b = std.bytes.Bytes.new()
+        b.push_u16_be(r.kind)
+        if r.kind == SRV {
+            b.push_u16_be(r.priority)
+            b.push_u16_be(r.weight)
+            b.push_u16_be(r.port)
+            write_name(mut b, r.target)?
+        } else { b.push_bytes(r.data) }
+        out.push(std.bytes.Bytes.into_vec(move b))
+    }
+    out.sort_by { a, b => compare_bytes(a, b) }
+    out
+}
+
+priv fn loses_probe(local: [Record], remote: [Record], name: str) -> bool fails { Error } {
+    let a = proposals(local, name)?
+    let b = proposals(remote, name)?
+    if a.is_empty() || b.is_empty() { return false }
+    for i in 0..a.len() {
+        if i >= b.len() { return false }
+        let cmp = compare_bytes(a[i], b[i])
+        if cmp != .Equal { return cmp == .Less }
+    }
+    a.len() < b.len()
+}
+
+priv fn disputed(local: [Record], remote: [Record], name: str) -> bool {
+    for r in remote {
+        if r.ttl == 0 || !same(r.name, name) || r.kind == PTR { continue }
+        let conflict = false
+        for ours in local {
+            if !same(ours.name, name) || ours.kind != r.kind { continue }
+            if equivalent(ours, r) { conflict = false; break }
+            conflict = true
+        }
+        if conflict { return true }
+    }
+    false
+}
+
+priv fn conflict(mut st: State, i: u64, packet: Packet, now: u64, v6: bool) needs { Multicast } fails { Error } {
+    if !packet.response && packet.authorities.is_empty() { return }
+    let index = st.links[i].iface.index
+    for j in 0..st.links[i].services.len() {
+        let item = st.links[i].services[j].clone()
+        if !packet.response && item.announced { continue }
+        if !selected(item.info, st.links[i], v6) { continue }
+        let local = shared_host(st.links[i], item.info, v6, true).announcement()?
+        for host in [false, true] {
+            let name = if host { item.info.hostname[0..item.info.hostname.len()] } else { item.info.fullname[0..item.info.fullname.len()] }
+            if !packet.response {
+                if loses_probe(local.answers, packet.authorities, name)? {
+                    st.links[i].services[j].probes = 3
+                    st.links[i].services[j].next = now + 1000
+                }
+                continue
+            }
+            if !disputed(local.answers, packet.answers, name) && !disputed(local.answers, packet.additional, name) { continue }
+            st.metrics.conflicts += 1
+            if item.announced && (item.defended == 0 || item.defended + 1000 < now) {
+                st.links[i].services[j].defended = now
+                send_packet(st.links[i], st.options.port, local, Destination { ipv4: !v6, ipv6: v6 }, mut st.metrics)?
+                break
+            }
+            let next = renamed(name, host)
+            loop {
+                let taken = for other in st.links[i].services {
+                    if same(next, other.info.hostname) || same(next, other.info.fullname) ||
+                       same(next, other.host) || same(next, other.original) { break true }
+                } else { false }
+                if !taken { break }
+                next = renamed(next, host)
+            }
+            for k in 0..st.links[i].services.len() {
+                if host {
+                    if !same(st.links[i].services[k].info.hostname, name) { continue }
+                    st.links[i].services[k].info.hostname = next.clone()
+                } else {
+                    if j != k { continue }
+                    st.links[i].services[k].info.fullname = next.clone()
+                }
+                st.links[i].services[k].probes = 3
+                st.links[i].services[k].next = now + 250
+                st.links[i].services[k].defended = 0
+                st.links[i].services[k].repeat = true
+                st.links[i].services[k].announced = false
+            }
+            st.events.push(ScopedEvent { index: index, event: .NameConflict(name.clone()) })
+            report(mut st, .NameChange(name.clone(), next.clone(), index))
+            break
+        }
+    }
+}

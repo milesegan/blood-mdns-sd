@@ -1,0 +1,56 @@
+namespace integration.lifecycle
+
+pub fn main() fails { mdns_sd.Error } {
+    provide { mdns_sd.Multicast } {
+        let opts = mdns_sd.Options { port: 15366, ipv6: false }
+        let a = mdns_sd.ServiceDaemon.new(opts)?
+        defer mdns_sd.ServiceDaemon.shutdown(move a)
+        let b = mdns_sd.ServiceDaemon.new(opts)?
+        defer mdns_sd.ServiceDaemon.shutdown(move b)
+        b.disable_interface(.All)?
+        if !b.status().is_empty() { fail .Network }
+        b.enable_interface(.LoopbackV4)?
+        if b.status().len() != 1 { fail .Network }
+        b.set_ip_check_interval(1)
+        b.set_multicast_loop_v4(true)?
+        b.set_max_packet_size(.All, 512)?
+        let s = mdns_sd.ServiceInfo.new("_life._tcp.local.", "office", "desk.local.", "127.0.0.1", 1234)?
+        a.register(s, false)?
+        b.resolve_hostname("DESK.LOCAL.")?
+        b.resolve_hostname("missing.local.", 400)?
+        b.browse(s.ty)?
+        let start = std.perf.now_ns()
+        let updated = false
+        let cached = false
+        let timed_out = false
+        let address = false
+        let stopped = false
+        let cache_result = false
+        while std.perf.now_ns() - start < 5000000000 {
+            let _ = a.poll(10)?
+            for e in b.poll(10)? {
+                if e is .SearchStopped(name) { if name == s.ty && cache_result { stopped = true } }
+                if e is .SearchTimeout(name) { if name == "missing.local." { timed_out = true } }
+                if e is .AddressesFound(name, ips) {
+                    if name == "DESK.LOCAL." && !ips.is_empty() { address = true }
+                }
+                if e is .ServiceResolved(info) {
+                    if info.port == 1234 && !updated {
+                        s.port = 2345
+                        a.register(s)?
+                        updated = true
+                    } else if info.port == 2345 && !cached {
+                        b.verify(s.fullname)?
+                        b.browse_cache(s.ty)?
+                        cached = true
+                    } else if info.port == 2345 && cached { cache_result = true }
+                }
+            }
+            if timed_out && address && stopped {
+                let _ = a.unregister(s.fullname)?
+                return
+            }
+        }
+        fail .Network
+    }
+}

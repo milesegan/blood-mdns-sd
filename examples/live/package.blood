@@ -1,0 +1,4 @@
+Package {
+    name: "integration"
+    deps: [Dep { name: "mdns_sd", allow_ffi: true }]
+}

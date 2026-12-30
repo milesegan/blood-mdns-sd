@@ -1,0 +1,144 @@
+namespace mdns_sd
+
+@derive(Copy)
+pub struct BrowseOptions {
+    pub live_subtypes: bool = false
+    pub cache_only: bool = false
+}
+
+priv fn stop_search(mut st: State, name: str) {
+    for j in 0..st.searches.len() {
+        if same(st.searches[j].name, name) {
+            let _ = st.searches.remove(j) ?? return
+            for i in 0..st.links.len() {
+                st.links[i].cache.stop(name)
+                collect_events(mut st, i)
+            }
+            st.events.push(ScopedEvent { index: 0, event: .SearchStopped(name.clone()) })
+            return
+        }
+    }
+}
+
+priv fn start_search(mut st: State, spec: SearchSpec) fails { Error } {
+    let validator = Cache.new()
+    validator.watch(spec.name, spec.mode, spec.subtypes)?
+    if spec.mode != .CacheOnly { stop_search(mut st, spec.name) }
+    st.events.push(ScopedEvent { index: 0, event: .SearchStarted(spec.name.clone()) })
+    for i in 0..st.links.len() {
+        st.links[i].cache.expire(now_ms())
+        st.links[i].cache.watch(spec.name, spec.mode, spec.subtypes)?
+        if spec.mode != .CacheOnly {
+            let j = st.links[i].cache.watches.len() - 1
+            st.links[i].cache.watches[j].next = now_ms() + 10 + std.perf.now_ns() % 40
+        }
+        collect_events(mut st, i)
+    }
+    if spec.mode == .CacheOnly {
+        st.events.push(ScopedEvent { index: 0, event: .SearchStopped(spec.name.clone()) })
+    } else { st.searches.push(spec.clone()) }
+}
+
+pub fn ServiceDaemon.browse_with(mut d: ServiceDaemon, ty: str, opts: BrowseOptions) fails { Error } {
+    let mode: Search = if opts.cache_only { .CacheOnly } else { .Browse }
+    start_search(mut d.state, SearchSpec { name: ty.clone(), mode: mode, subtypes: opts.live_subtypes, deadline: std.u64.MAX })?
+}
+
+pub fn ServiceDaemon.browse(mut d: ServiceDaemon, ty: str) fails { Error } {
+    d.browse_with(ty, BrowseOptions {})?
+}
+
+pub fn ServiceDaemon.browse_cache(mut d: ServiceDaemon, ty: str) fails { Error } {
+    d.browse_with(ty, BrowseOptions { cache_only: true })?
+}
+
+pub fn ServiceDaemon.stop_browse(mut d: ServiceDaemon, ty: str) { stop_search(mut d.state, ty) }
+
+pub fn ServiceDaemon.resolve_hostname(mut d: ServiceDaemon, hostname: str, timeout_ms: u32 = 0) fails { Error } {
+    let until = if timeout_ms == 0 { std.u64.MAX } else { now_ms() + timeout_ms.to_u64() }
+    start_search(mut d.state, SearchSpec { name: hostname.clone(), mode: .Hostname, deadline: until, subtypes: false })?
+}
+
+pub fn ServiceDaemon.stop_resolve_hostname(mut d: ServiceDaemon, name: str) { stop_search(mut d.state, name) }
+
+pub fn ServiceDaemon.verify(mut d: ServiceDaemon, fullname: str, timeout_ms: u32 = 1000) needs { Multicast } fails { Error } {
+    let deadline = now_ms() + timeout_ms.to_u64()
+    for i in 0..d.state.links.len() {
+        let q = Packet { questions: [Question { name: fullname.clone(), kind: ANY }] }
+        for j in 0..d.state.links[i].cache.entries.len() {
+            let r = d.state.links[i].cache.entries[j].record
+            if r.kind == PTR && same(r.target, fullname) {
+                q.questions.push(Question { name: r.name.clone() })
+            } else if same(r.name, fullname) {
+                if r.kind == SRV { q.questions.push(Question { name: r.target.clone(), kind: ANY }) }
+            } else { continue }
+            if d.state.links[i].cache.entries[j].expires > deadline {
+                d.state.links[i].cache.entries[j].expires = deadline
+            }
+        }
+        send_packet(d.state.links[i], d.state.options.port, q, Destination {}, mut d.state.metrics)?
+    }
+}
+
+pub fn ServiceDaemon.register(mut d: ServiceDaemon, info: ServiceInfo, probe: bool = true) needs { Multicast } fails { Error } {
+    if !local_name(info.hostname) || !valid_type(info.ty) || info.ty.split(".")[0].len() > d.state.max_name + 1 { fail .InvalidName }
+    let instance = instance_name_unescaped(info.fullname)
+    let label = instance.replace("\\", "\\\\").replace(".", "\\.")
+    if instance.is_empty() || instance.len() > 63 || !same(info.fullname, "$label.${info.ty}") { fail .InvalidName }
+    if !info.subtype.is_empty() && !same(primary_type(info.subtype)?, info.ty) { fail .InvalidName }
+    let s = info.clone()
+    s.requires_probe = probe && info.requires_probe
+    s.set_host_ttl(info.host_ttl)?
+    s.set_other_ttl(info.other_ttl)?
+    let ann = s.announcement()?
+    let _ = ann.datagrams(8952)?
+    if s.requires_probe { let _ = probe_packet(s, ann).datagrams(8952)? }
+    for i in 0..d.state.registrations.len() {
+        if same(d.state.registrations[i].fullname, info.fullname) {
+            let _ = d.state.registrations.remove(i) ?? fail .Network
+            break
+        }
+    }
+    for i in 0..d.state.links.len() {
+        let previous: Option<Publication> = .None
+        for item in d.state.links[i].services {
+            if same(item.original, s.fullname) { previous = .Some(item.clone()); break }
+        }
+        install(mut d.state.links[i], s, now_ms())
+        if previous is .Some(old) {
+            goodbye(d.state.links[i], old, d.state.options.port, mut d.state.metrics)?
+        }
+    }
+    d.state.registrations.push(move s)
+}
+
+pub fn ServiceDaemon.unregister(mut d: ServiceDaemon, fullname: str) -> bool needs { Multicast } fails { Error } {
+    let removed = false
+    let name = fullname.clone()
+    for link in d.state.links {
+        for s in link.services { if same(s.info.fullname, fullname) { name = s.original.clone() } }
+    }
+    for original in d.state.registrations {
+        if same(original.fullname, fullname) { name = original.fullname.clone(); break }
+    }
+    for i in 0..d.state.registrations.len() {
+        if same(d.state.registrations[i].fullname, name) {
+            let _ = d.state.registrations.remove(i) ?? fail .Network
+            removed = true
+            break
+        }
+    }
+    for i in 0..d.state.links.len() {
+        for j in 0..d.state.links[i].services.len() {
+            if same(d.state.links[i].services[j].original, name) {
+                let s = d.state.links[i].services.remove(j) ?? fail .Network
+                goodbye(d.state.links[i], s, d.state.options.port, mut d.state.metrics)?
+                if s.announced {
+                    d.state.links[i].withdrawals.push(Withdrawal { item: move s, due: now_ms() + 120 })
+                }
+                break
+            }
+        }
+    }
+    removed
+}

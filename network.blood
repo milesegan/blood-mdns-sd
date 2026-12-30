@@ -1,0 +1,202 @@
+namespace mdns_sd
+
+@derive(Eq, Show)
+pub enum IfKind {
+    All
+    IPv4
+    IPv6
+    Name(str)
+    Addr(std.sys.IpAddr)
+    Index(u32)
+    IndexV4(u32)
+    IndexV6(u32)
+    LoopbackV4
+    LoopbackV6
+}
+
+priv fn is_v6(ip: std.sys.IpAddr) -> bool {
+    if ip is .V6(_) { return true }
+    false
+}
+
+priv fn matches(kind: IfKind, iface: Interface, v6: bool) -> bool {
+    match kind {
+        .All => true
+        .IPv4 => !v6
+        .IPv6 => v6
+        .Name(name) => name == iface.name
+        .Addr(ip) => is_v6(ip) == v6 && iface.addresses.contains(ip)
+        .Index(index) => index == iface.index
+        .IndexV4(index) => !v6 && index == iface.index
+        .IndexV6(index) => v6 && index == iface.index
+        .LoopbackV4 => !v6 && iface.loopback
+        .LoopbackV6 => v6 && iface.loopback
+    }
+}
+
+priv fn enabled(st: State, iface: Interface, v6: bool) -> bool {
+    if st.options.interface_index != 0 && st.options.interface_index != iface.index { return false }
+    if !st.options.apple_p2p && (iface.name.starts_with("awdl") || iface.name.starts_with("llw")) { return false }
+    let on = if v6 { st.options.ipv6 } else { st.options.ipv4 }
+    for rule in st.rules {
+        if matches(rule.kind, iface, v6) { on = rule.on }
+    }
+    if !on { return false }
+    for ip in iface.addresses { if is_v6(ip) == v6 { return true } }
+    false
+}
+
+priv fn ip_bytes(ip: std.sys.IpAddr) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match ip {
+        .V4(v) => { for c in v.octets() { out.push(c) } }
+        .V6(v) => { for c in v.octets() { out.push(c) } }
+    }
+    out
+}
+
+priv fn link_local(ip: std.sys.IpAddr) -> bool {
+    let bytes = ip_bytes(ip)
+    if is_v6(ip) { return bytes[0] == 254 && (bytes[1] & 192) == 128 }
+    bytes[0] == 169 && bytes[1] == 254
+}
+
+priv fn on_link(iface: Interface, ip: std.sys.IpAddr) -> bool {
+    if iface.addresses.contains(ip) { return true }
+    if iface.loopback && !is_v6(ip) { return ip_bytes(ip)[0] == 127 }
+    let data = ip_bytes(ip)
+    for i in 0..iface.masks.len() {
+        let mask = iface.masks[i]
+        if mask.len() != data.len() { continue }
+        let local = ip_bytes(iface.addresses[i])
+        let ok = for j in 0..mask.len() {
+            if (local[j] & mask[j]) != (data[j] & mask[j]) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn selected(s: ServiceInfo, link: Link, v6: bool) -> bool {
+    if (v6 && link.v6 < 0) || (!v6 && link.v4 < 0) { return false }
+    if s.interfaces.is_empty() { return true }
+    for rule in s.interfaces { if matches(rule, link.iface, v6) { return true } }
+    false
+}
+
+priv fn localize(info: ServiceInfo, link: Link) -> ServiceInfo {
+    let s = info.clone()
+    s.addresses.clear()
+    if info.addresses.is_empty() || info.addr_auto {
+        for ip in link.iface.addresses {
+            if selected(info, link, is_v6(ip)) && (!info.link_local_only || link_local(ip)) {
+                s.addresses.push(ip)
+            }
+        }
+    }
+    for ip in info.addresses {
+        if selected(info, link, is_v6(ip)) && on_link(link.iface, ip) && !s.addresses.contains(ip) &&
+            (!info.link_local_only || link_local(ip)) { s.addresses.push(ip) }
+    }
+    s
+}
+
+@derive(Copy)
+priv struct Destination {
+    peer: Option<std.sys.SocketAddr> = .None
+    ipv4: bool = true
+    ipv6: bool = true
+}
+
+// A hostname owns one address RRset per link. Include its other publishers
+// so cache flushes and conflict detection see the complete set.
+priv fn shared_host(link: Link, info: ServiceInfo, v6: bool, probing: bool) -> ServiceInfo {
+    let result = info.clone()
+    for other in link.services {
+        if (!probing && !other.announced) || !selected(other.info, link, v6) ||
+           !same(other.info.hostname, info.hostname) { continue }
+        for ip in other.info.addresses {
+            if !result.addresses.contains(ip) { result.addresses.push(ip) }
+        }
+    }
+    result
+}
+
+priv fn send_packet(link: Link, port: u16, packet: Packet, dst: Destination, mut metrics: Metrics) needs { Multicast } fails { Error } {
+    for v6 in [false, true] {
+        let fd = if v6 { link.v6 } else { link.v4 }
+        if fd < 0 || (v6 && !dst.ipv6) || (!v6 && !dst.ipv4) { continue }
+        let endpoint = group(v6, port, link.iface.index)
+        if dst.peer is .Some(addr) {
+            if is_v6(addr.ip()) != v6 { continue }
+            endpoint = addr
+        }
+        let (addr, n) = std.os.sockaddr_encode(endpoint)
+        let limit = if v6 { link.max_v6 } else { link.max_v4 }
+        for bytes in split_packet(packet, limit, if v6 { 8952 } else { 8972 })? {
+            if Multicast.send(fd, bytes, 0, addr, n) < 0 {
+                metrics.send_errors += 1
+            } else { metrics.sent += 1 }
+        }
+    }
+}
+
+@derive(Eq, Copy)
+priv enum Route {
+    Direct
+    Group
+    MulticastOnly
+}
+
+// RFC 6762 §§5.5 and 11. Only the two link-local mDNS groups establish
+// locality independently of the sender's prefix. Never direct a reply to
+// an off-prefix source, even when a multicast query requests unicast.
+priv fn receive_route(iface: Interface, source: std.sys.IpAddr, dst: std.sys.IpAddr) -> Option<Route> {
+    let v6 = is_v6(source)
+    if v6 != is_v6(dst) { return .None }
+    let local = (v6 && link_local(source)) || on_link(iface, source)
+    if dst == group(v6, 5353, iface.index).ip() {
+        if local { return .Some(.Group) }
+        return .Some(.MulticastOnly)
+    }
+    if local && iface.addresses.contains(dst) { return .Some(.Direct) }
+    .None
+}
+
+priv struct Incoming {
+    link: u64
+    peer: std.sys.SocketAddr
+    destination: std.sys.IpAddr
+    data: Vec<u8>
+}
+
+// Each pollfd occupies one 64-bit word on both supported ABIs. Rotate the
+// starting descriptor once so busy interfaces cannot indefinitely delay other links.
+priv fn read_one(links: [Link], start: u64, timeout: i32) -> Option<Incoming> needs { Multicast } fails { Error } {
+    let items: Vec<u64> = []
+    let owners: Vec<u64> = []
+    for i in 0..links.len() {
+        for fd in [links[i].v4, links[i].v6] {
+            if fd >= 0 {
+                items.push(fd.to_u64() + 4294967296)
+                owners.push(i)
+            }
+        }
+    }
+    let count = items.len()
+    let ready = Multicast.wait(mut items.slice_mut(0, count), std.ffi.CNfds.from_u64(count), timeout) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR { return .None }
+            fail .Network
+        }
+    }
+    if ready == 0 { return .None }
+    for off in 0..count {
+        let i = (off + start) % count
+        if (items[i] & 281474976710656) == 0 { continue }
+        let fd = (items[i] % 4294967296).to_i32()
+        let owner = owners[i]
+        return receive_message(fd, owner, fd == links[owner].v6)?
+    }
+    fail .Network
+}

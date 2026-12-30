@@ -1,0 +1,370 @@
+namespace mdns_sd
+
+@derive(Copy)
+pub struct Options {
+    pub port: u16 = 5353
+    pub interface_index: u32 = 0
+    pub ipv4: bool = true
+    pub ipv6: bool = true
+    pub multicast_loop: bool = true
+    pub apple_p2p: bool = false
+    pub ip_check_interval: u32 = 5
+    pub unsolicited: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Metrics {
+    pub sent: u64 = 0
+    pub received: u64 = 0
+    pub send_errors: u64 = 0
+    pub malformed: u64 = 0
+    pub conflicts: u64 = 0
+    pub probes: u64 = 0
+    pub announcements: u64 = 0
+    pub responses: u64 = 0
+    pub queries: u64 = 0
+    pub suppressed: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum DaemonEvent {
+    Announce(str, u32)
+    Respond(str, u32)
+    NameChange(str, str, u32)
+    IpAdd(std.sys.IpAddr, u32)
+    IpDel(std.sys.IpAddr, u32)
+    SocketError(str, bool)
+    Error(Error)
+}
+
+@derive(Eq, Show)
+pub struct ScopedEvent {
+    pub index: u32
+    pub event: ServiceEvent
+}
+
+@derive(Eq, Show)
+pub struct SocketState {
+    pub iface: Interface
+    pub ipv4: bool
+    pub ipv6: bool
+}
+
+priv struct Publication {
+    info: ServiceInfo
+    original: str
+    host: str
+    next: u64
+    probes: u8
+    announced: bool = false
+    repeat: bool = true
+    defended: u64 = 0
+}
+
+priv struct Withdrawal {
+    item: Publication
+    due: u64
+}
+
+priv struct Recent {
+    record: Record
+    sent: u64
+    v6: bool
+}
+
+priv struct Pending {
+    route: Route
+    packet: Packet
+    peer: std.sys.SocketAddr
+    due: u64
+}
+
+priv struct Rule {
+    kind: IfKind
+    on: bool
+}
+
+priv struct Limit {
+    kind: IfKind
+    size: u64
+}
+
+priv struct SearchSpec {
+    name: str
+    mode: Search
+    subtypes: bool
+    deadline: u64
+}
+
+priv struct State {
+    options: Options
+    links: Vec<Link> = []
+    registrations: Vec<ServiceInfo> = []
+    searches: Vec<SearchSpec> = []
+    rules: Vec<Rule> = []
+    limits: Vec<Limit> = []
+    events: Vec<ScopedEvent> = []
+    monitor: Vec<DaemonEvent> = []
+    monitoring: bool = false
+    loop4: bool
+    loop6: bool
+    next_check: u64 = 0
+    max_name: u64 = 15
+    cursor: u64 = 0
+    metrics: Metrics = Metrics {}
+}
+
+pub linear struct ServiceDaemon {
+    priv state: State
+}
+
+priv fn now_ms() -> u64 { std.perf.now_ns() / 1000000 }
+
+priv fn report(mut st: State, event: DaemonEvent) {
+    if st.monitoring && st.monitor.len() < 1024 { st.monitor.push(event.clone()) }
+}
+
+priv fn collect_events(mut st: State, i: u64) {
+    let index = st.links[i].iface.index
+    for event in st.links[i].cache.drain() {
+        if event is .SearchStarted(_) { continue }
+        if event is .SearchStopped(_) { continue }
+        st.events.push(ScopedEvent { index: index, event: event.clone() })
+    }
+}
+
+priv fn install(mut link: Link, s: ServiceInfo, now: u64) {
+    // A delayed goodbye must never remove a fresh registration of the same name.
+    let n = link.withdrawals.len()
+    while n > 0 {
+        n -= 1
+        if same(link.withdrawals[n].item.original, s.fullname) {
+            let _ = link.withdrawals.remove(n) ?? return
+        }
+    }
+    let info = localize(s, link)
+    let active = false
+    let probes: u8 = if s.requires_probe { 3 } else { 0 }
+    for i in 0..link.services.len() {
+        if same(link.services[i].original, s.fullname) {
+            let previous = link.services.remove(i) ?? return
+            info.fullname = previous.info.fullname.clone()
+            if same(previous.host, s.hostname) { info.hostname = previous.info.hostname.clone() }
+            if previous.announced && same(previous.host, s.hostname) { probes = 0; active = true }
+            break
+        }
+    }
+    if info.addresses.is_empty() { return }
+    for existing in link.services {
+        if same(existing.host, s.hostname) { info.hostname = existing.info.hostname.clone() }
+    }
+    let jitter = if probes > 0 { std.perf.now_ns() % 251 } else { 0 }
+    link.services.push(Publication { info: move info, original: s.fullname.clone(), host: s.hostname.clone(), probes: probes, announced: active, next: now + jitter })
+}
+
+// A replacement retains its unique SRV/TXT records via cache flush. Withdraw
+// only obsolete PTRs and addresses without another owner on this transport.
+priv fn withdrawal_packet(link: Link, item: Publication, v6: bool) -> Packet fails { Error } {
+    let p = item.info.announcement(true)?
+    for other in link.services {
+        if !other.announced || !selected(other.info, link, v6) { continue }
+        let j = p.answers.len()
+        while j > 0 {
+            j -= 1
+            let r = p.answers[j]
+            let keep = false
+            if address(r) is .Some(ip) {
+                keep = same(other.info.hostname, r.name) && other.info.addresses.contains(ip)
+            } else if same(other.info.fullname, item.info.fullname) {
+                keep = r.kind != PTR || same(r.name, other.info.ty) || same(r.name, other.info.subtype)
+            }
+            if keep { let _ = p.answers.remove(j) ?? fail .Network }
+        }
+    }
+    p
+}
+
+priv fn goodbye(link: Link, item: Publication, port: u16, mut metrics: Metrics) needs { Multicast } fails { Error } {
+    if !item.announced { return }
+    for v6 in [false, true] {
+        if !selected(item.info, link, v6) { continue }
+        let p = withdrawal_packet(link, item, v6)?
+        if !p.answers.is_empty() {
+            send_packet(link, port, p, Destination { ipv4: !v6, ipv6: v6 }, mut metrics)?
+        }
+    }
+}
+
+priv fn retire(mut st: State, i: u64) needs { Multicast } {
+    let link = st.links.remove(i) ?? return
+    defer close_link(link)
+
+    while !link.services.is_empty() {
+        let item = link.services.pop() ?? break
+        goodbye(link, item, st.options.port, mut st.metrics) catch { err => report(mut st, .Error(err)) }
+    }
+    link.cache.entries.clear()
+    notify(mut link.cache)
+    for event in link.cache.drain() {
+        st.events.push(ScopedEvent { index: link.iface.index, event: event.clone() })
+    }
+}
+
+priv fn apply_limits(mut link: Link, limits: [Limit]) {
+    for rule in limits {
+        if matches(rule.kind, link.iface, false) { link.max_v4 = rule.size }
+        if matches(rule.kind, link.iface, true) { link.max_v6 = rule.size }
+    }
+}
+
+priv fn rescan(mut st: State, force: bool) needs { Multicast } fails { Error } {
+    let now = now_ms()
+    st.next_check = if st.options.ip_check_interval == 0 { std.u64.MAX } else { now + st.options.ip_check_interval.to_u64() * 1000 }
+    let all = interfaces()?
+    let previous: Vec<Interface> = []
+    for active in st.links { previous.push(active.iface.clone()) }
+    let i = st.links.len()
+    while i > 0 {
+        i -= 1
+        let iface = st.links[i].iface
+        let changed = force && (enabled(st, iface, false) != (st.links[i].v4 >= 0) ||
+            enabled(st, iface, true) != (st.links[i].v6 >= 0))
+        if changed || !all.contains(iface) { retire(mut st, i) }
+    }
+    for iface in all {
+        let existing = false
+        for j in 0..st.links.len() {
+            if st.links[j].iface != iface { continue }
+            existing = true
+            // Retry a failed family independently, keeping the other socket and its cache.
+            if st.links[j].v4 < 0 && enabled(st, iface, false) {
+                st.links[j].v4 = open_socket(iface, false, st.options.port, st.loop4) ?? -1
+                if st.links[j].v4 >= 0 { for s in st.registrations { install(mut st.links[j], s, now) } }
+            }
+            if st.links[j].v6 < 0 && enabled(st, iface, true) {
+                st.links[j].v6 = open_socket(iface, true, st.options.port, st.loop6) ?? -1
+                if st.links[j].v6 >= 0 { for s in st.registrations { install(mut st.links[j], s, now) } }
+            }
+        }
+        if existing { continue }
+        let link = Link { iface: iface.clone() }
+        if enabled(st, iface, false) {
+            link.v4 = open_socket(iface, false, st.options.port, st.loop4) ?? -1
+            if link.v4 < 0 { report(mut st, .SocketError(iface.name.clone(), false)) }
+        }
+        if enabled(st, iface, true) {
+            link.v6 = open_socket(iface, true, st.options.port, st.loop6) ?? -1
+            if link.v6 < 0 { report(mut st, .SocketError(iface.name.clone(), true)) }
+        }
+        if link.v4 < 0 && link.v6 < 0 { continue }
+        apply_limits(mut link, st.limits)
+
+        for s in st.registrations { install(mut link, s, now) }
+        for w in st.searches {
+            link.cache.watch(w.name, w.mode, w.subtypes) catch { err => { close_link(link); fail err } }
+        }
+        st.links.push(move link)
+    }
+    for iface in previous {
+        for ip in iface.addresses {
+            let kept = for active in st.links {
+                if active.iface.index == iface.index && active.iface.addresses.contains(ip) { break true }
+            } else { false }
+            if !kept { report(mut st, .IpDel(ip, iface.index)) }
+        }
+    }
+    for i in 0..st.links.len() {
+        let index = st.links[i].iface.index
+        for j in 0..st.links[i].iface.addresses.len() {
+            let ip = st.links[i].iface.addresses[j]
+            let kept = for old in previous {
+                if old.index == index && old.addresses.contains(ip) { break true }
+            } else { false }
+            if !kept { report(mut st, .IpAdd(ip, index)) }
+        }
+    }
+}
+
+pub fn ServiceDaemon.new(options: Options = Options {}) -> ServiceDaemon needs { Multicast } fails { Error } {
+    if options.port == 0 { fail .InvalidOption }
+    let st = State { options: options, loop4: options.multicast_loop, loop6: options.multicast_loop }
+    rescan(mut st, false)?
+    if st.links.is_empty() { fail .Network }
+    ServiceDaemon { state: move st }
+}
+
+pub fn ServiceDaemon.new_with_port(port: u16) -> ServiceDaemon needs { Multicast } fails { Error } {
+    ServiceDaemon.new(Options { port: port })?
+}
+
+pub fn ServiceDaemon.shutdown(move d: ServiceDaemon) needs { Multicast } {
+    let ServiceDaemon { state } = move d
+    while !state.links.is_empty() {
+        let last = state.links.len() - 1
+        retire(mut state, last)
+    }
+}
+
+pub fn ServiceDaemon.status(d: ServiceDaemon) -> Vec<SocketState> {
+    let out: Vec<SocketState> = []
+    for link in d.state.links {
+        out.push(SocketState { iface: link.iface.clone(), ipv4: link.v4 >= 0, ipv6: link.v6 >= 0 })
+    }
+    out
+}
+
+pub fn ServiceDaemon.monitor(mut d: ServiceDaemon) -> Vec<DaemonEvent> {
+    d.state.monitoring = true
+    std.mem.replace(mut d.state.monitor, [])
+}
+
+pub fn ServiceDaemon.get_metrics(d: ServiceDaemon) -> Metrics { d.state.metrics.clone() }
+
+pub fn ServiceDaemon.set_service_name_len_max(mut d: ServiceDaemon, n: u64) fails { Error } {
+    if n > 30 { fail .InvalidOption }
+    d.state.max_name = n
+}
+
+pub fn ServiceDaemon.set_max_packet_size(mut d: ServiceDaemon, kind: IfKind, size: u64) fails { Error } {
+    if size < 512 || size > 8952 { fail .InvalidOption }
+    d.state.limits.push(Limit { kind: kind.clone(), size: size })
+    for i in 0..d.state.links.len() { apply_limits(mut d.state.links[i], d.state.limits) }
+}
+
+pub fn ServiceDaemon.get_ip_check_interval(d: ServiceDaemon) -> u32 { d.state.options.ip_check_interval }
+
+pub fn ServiceDaemon.set_ip_check_interval(mut d: ServiceDaemon, seconds: u32) {
+    d.state.options.ip_check_interval = seconds
+    d.state.next_check = if seconds == 0 { std.u64.MAX } else { now_ms() + seconds.to_u64() * 1000 }
+}
+
+pub fn ServiceDaemon.accept_unsolicited(mut d: ServiceDaemon, on: bool) { d.state.options.unsolicited = on }
+
+pub fn ServiceDaemon.include_apple_p2p(mut d: ServiceDaemon, on: bool) needs { Multicast } fails { Error } {
+    d.state.options.apple_p2p = on
+    rescan(mut d.state, true)?
+}
+
+pub fn ServiceDaemon.enable_interface(mut d: ServiceDaemon, kind: IfKind) needs { Multicast } fails { Error } {
+    d.state.rules.push(Rule { kind: kind.clone(), on: true })
+    rescan(mut d.state, true)?
+}
+
+pub fn ServiceDaemon.disable_interface(mut d: ServiceDaemon, kind: IfKind) needs { Multicast } fails { Error } {
+    d.state.rules.push(Rule { kind: kind.clone(), on: false })
+    rescan(mut d.state, true)?
+}
+
+pub fn ServiceDaemon.set_multicast_loop_v4(mut d: ServiceDaemon, on: bool) needs { Multicast } fails { Error } {
+    d.state.loop4 = on
+    for link in d.state.links {
+        if link.v4 >= 0 { socket_option(link.v4, 0, if DARWIN { 11 } else { 34 }, [if on { 1 } else { 0 }])? }
+    }
+}
+
+pub fn ServiceDaemon.set_multicast_loop_v6(mut d: ServiceDaemon, on: bool) needs { Multicast } fails { Error } {
+    d.state.loop6 = on
+    for link in d.state.links {
+        if link.v6 >= 0 { integer_option(link.v6, std.os.IPPROTO_IPV6, if DARWIN { 11 } else { 19 }, if on { 1 } else { 0 })? }
+    }
+}

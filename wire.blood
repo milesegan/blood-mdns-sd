@@ -1,0 +1,336 @@
+namespace mdns_sd
+
+pub const A: u16 = 1
+pub const CNAME: u16 = 5
+pub const HINFO: u16 = 13
+pub const NSEC: u16 = 47
+pub const SVCB: u16 = 64
+pub const HTTPS: u16 = 65
+pub const PTR: u16 = 12
+pub const TXT: u16 = 16
+pub const AAAA: u16 = 28
+pub const SRV: u16 = 33
+pub const ANY: u16 = 255
+
+@derive(Eq, Show)
+pub struct Question {
+    pub name: str
+    pub kind: u16 = PTR
+    pub unicast: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Record {
+    pub name: str
+    pub kind: u16
+    pub ttl: u32
+    pub flush: bool = false
+    pub target: str = ""
+    pub port: u16 = 0
+    pub priority: u16 = 0
+    pub weight: u16 = 0
+    pub data: Vec<u8> = []
+}
+
+@derive(Eq, Show)
+pub struct Packet {
+    pub id: u16 = 0
+    pub response: bool = false
+    pub truncated: bool = false
+    pub questions: Vec<Question> = []
+    pub answers: Vec<Record> = []
+    pub authorities: Vec<Record> = []
+    pub additional: Vec<Record> = []
+}
+
+priv fn write_name(mut b: std.bytes.Bytes, name: str) fails { Error } {
+    if name.is_empty() { b.push_byte(0); return }
+    if !name.ends_with(".") { fail .InvalidName }
+    let start = b.len()
+    let label = std.bytes.Bytes.new()
+    let escape = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if escape {
+            if c != 46 && c != 92 { fail .InvalidName }
+            label.push_byte(c)
+            escape = false
+        } else if c == 92 {
+            escape = true
+        } else if c == 46 {
+            if label.is_empty() || label.len() > 63 { fail .InvalidName }
+            b.push_byte(label.len().to_u8())
+            b.push_bytes(label.view_of())
+            label.clear()
+        } else { label.push_byte(c) }
+    }
+    if !label.is_empty() || b.len() - start > 254 { fail .InvalidName }
+    b.push_byte(0)
+}
+
+// A pointer consumes two bytes at the original cursor. Subsequent reads
+// follow strictly decreasing offsets and cannot revisit the current label.
+priv fn read_name(d: [u8], mut cursor: u64) -> str fails { Error } {
+    let pos = cursor
+    let limit = d.len()
+    let size: u64 = 1
+    let name = ""
+    let jumps: u64 = 0
+    loop {
+        if pos >= limit { fail .MalformedPacket }
+        let n = d[pos].to_u64()
+        if n >= 192 {
+            if pos + 2 > limit || jumps >= 128 { fail .MalformedPacket }
+            if jumps == 0 { cursor = pos + 2 }
+            limit = pos
+            pos = (n - 192) * 256 + d[pos + 1].to_u64()
+            jumps += 1
+            continue
+        }
+        pos += 1
+        if n == 0 {
+            if jumps == 0 { cursor = pos }
+            return name
+        }
+        size += n + 1
+        if n > 63 || pos + n > limit || size > 255 { fail .MalformedPacket }
+        let part = std.text.from_utf8_slice(d[pos..pos + n]) ?? fail .MalformedPacket
+        name.push(part.replace("\\", "\\\\").replace(".", "\\."))
+        name.push(".")
+        pos += n
+    }
+}
+
+// Offsets are relative to this message. Only index actual label starts,
+// including those after an escaped dot in an instance name.
+priv fn compressed(mut b: std.bytes.Bytes, mut names: Map<str, u16>, name: str) fails { Error } {
+    let raw = std.bytes.Bytes.new()
+    write_name(mut raw, name)?
+    let data = raw.view_of()
+    let pos: u64 = 0
+    let start: u64 = 0
+    while pos < data.len() && data[pos] != 0 {
+        let suffix = name[start..name.len()]
+        if names.lookup(suffix) is .Some(offset) {
+            b.push_u16_be(49152 + offset)
+            return
+        }
+        if b.len() < 16384 { names.insert(suffix.clone(), b.len().to_u16()) }
+        let end = pos + 1 + data[pos].to_u64()
+        b.push_bytes(data[pos..end])
+        pos = end
+        while start < name.len() {
+            let c = name.byte(start)
+            start += 1
+            if c == 46 { break }
+            if c == 92 { start += 1 }
+        }
+    }
+    b.push_byte(0)
+}
+
+priv fn write_record(mut b: std.bytes.Bytes, mut names: Map<str, u16>, r: Record) fails { Error } {
+    compressed(mut b, mut names, r.name)?
+    b.push_u16_be(r.kind)
+    b.push_u16_be(if r.flush { 32769 } else { 1 })
+    b.push_u32_be(r.ttl)
+    let at = b.len()
+    b.push_u16_be(0)
+    if r.kind == SRV {
+        b.push_u16_be(r.priority)
+        b.push_u16_be(r.weight)
+        b.push_u16_be(r.port)
+    }
+    if r.kind == PTR || r.kind == SRV || r.kind == CNAME {
+        compressed(mut b, mut names, r.target)?
+    } else {
+        if r.kind == NSEC { compressed(mut b, mut names, r.target)? }
+        b.push_bytes(r.data)
+    }
+    let n = b.len() - at - 2
+    if n > 65535 { fail .TooLarge }
+    b.put_u16_be(at, n.to_u16())
+}
+
+pub fn Packet.encode(p: Packet) -> Vec<u8> fails { Error } {
+    let b = std.bytes.Bytes.new()
+    let names = Map.new<str, u16>()
+    b.push_u16_be(p.id)
+    let flags: u16 = if p.response { 33792 } else { 0 }
+    if p.truncated { flags += 512 }
+    b.push_u16_be(flags)
+    for count in [p.questions.len(), p.answers.len(), p.authorities.len(), p.additional.len()] {
+        if count > 65535 { fail .TooLarge }
+        b.push_u16_be(count.to_u16())
+    }
+    for q in p.questions {
+        compressed(mut b, mut names, q.name)?
+        b.push_u16_be(q.kind)
+        b.push_u16_be(if q.unicast { 32769 } else { 1 })
+    }
+    for r in p.answers { write_record(mut b, mut names, r)? }
+    for r in p.authorities { write_record(mut b, mut names, r)? }
+    for r in p.additional { write_record(mut b, mut names, r)? }
+    if b.len() > 9000 { fail .TooLarge }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn read_records(d: [u8], mut pos: u64, count: u16) -> Vec<Record> fails { Error } {
+    let out: Vec<Record> = []
+    for _ in 0..count.to_u64() {
+        let name = read_name(d, mut pos)?
+        if pos + 10 > d.len() { fail .MalformedPacket }
+        let kind = std.bytes.load_u16_be(d, pos)
+        let class = std.bytes.load_u16_be(d, pos + 2)
+        let ttl = std.bytes.load_u32_be(d, pos + 4)
+        let end = pos + 10 + std.bytes.load_u16_be(d, pos + 8).to_u64()
+        if end > d.len() { fail .MalformedPacket }
+        pos += 10
+        if class % 32768 != 1 || (kind != SRV && kind != PTR && kind != TXT && kind != A && kind != AAAA && kind != CNAME && kind != HINFO && kind != NSEC && kind != HTTPS && kind != SVCB) {
+            pos = end
+            continue
+        }
+        let r = Record { name: move name, kind: kind, ttl: ttl, flush: class >= 32768 }
+        if kind == SRV {
+            if pos + 6 > end { fail .MalformedPacket }
+            r.priority = std.bytes.load_u16_be(d, pos)
+            r.weight = std.bytes.load_u16_be(d, pos + 2)
+            r.port = std.bytes.load_u16_be(d, pos + 4)
+            pos += 6
+        }
+        if kind == PTR || kind == SRV || kind == CNAME {
+            r.target = read_name(d, mut pos)?
+            if pos != end || (kind != SRV && r.target.is_empty()) { fail .MalformedPacket }
+        } else {
+            if kind == NSEC {
+                r.target = read_name(d, mut pos)?
+                if pos >= end { fail .MalformedPacket }
+                let k = pos
+                while k < end {
+                    if end - k < 2 { fail .MalformedPacket }
+                    let n = d[k + 1].to_u64()
+                    if n == 0 || n > 32 || k + 2 + n > end { fail .MalformedPacket }
+                    k += 2 + n
+                }
+            }
+            if (kind == A && end - pos != 4) || (kind == AAAA && end - pos != 16) { fail .MalformedPacket }
+            if kind == TXT { let _ = decode_txt(d[pos..end])? }
+            for i in pos..end { r.data.push(d[i]) }
+            pos = end
+        }
+        out.push(move r)
+    }
+    out
+}
+
+pub fn Packet.decode(d: [u8]) -> Packet fails { Error } {
+    if d.len() < 12 || d.len() > 9000 || d[2] % 128 >= 8 || d[3] % 16 != 0 { fail .MalformedPacket }
+    let p = Packet { id: std.bytes.load_u16_be(d, 0), response: d[2] >= 128, truncated: (d[2] & 2) != 0 }
+    let pos: u64 = 12
+    for _ in 0..std.bytes.load_u16_be(d, 4).to_u64() {
+        let name = read_name(d, mut pos)?
+        if pos + 4 > d.len() { fail .MalformedPacket }
+        let class = std.bytes.load_u16_be(d, pos + 2)
+        if class % 32768 == 1 || class % 32768 == 255 {
+            p.questions.push(Question { name: move name, kind: std.bytes.load_u16_be(d, pos), unicast: class >= 32768 })
+        }
+        pos += 4
+    }
+    p.answers = read_records(d, mut pos, std.bytes.load_u16_be(d, 6))?
+    p.authorities = read_records(d, mut pos, std.bytes.load_u16_be(d, 8))?
+    p.additional = read_records(d, mut pos, std.bytes.load_u16_be(d, 10))?
+    p
+}
+
+pub fn ServiceInfo.announcement(s: ServiceInfo, goodbye: bool = false) -> Packet fails { Error } {
+    let host = if goodbye { 0 } else { s.host_ttl }
+    let other = if goodbye { 0 } else { s.other_ttl }
+    let p = Packet { response: true }
+    p.answers.push(Record { name: s.ty.clone(), kind: PTR, ttl: other, target: s.fullname.clone() })
+    if !s.subtype.is_empty() {
+        p.answers.push(Record { name: s.subtype.clone(), kind: PTR, ttl: other, target: s.fullname.clone() })
+    }
+    p.answers.push(Record { name: s.fullname.clone(), kind: SRV, ttl: host, flush: true, target: s.hostname.clone(), port: s.port, priority: s.priority, weight: s.weight })
+    p.answers.push(Record { name: s.fullname.clone(), kind: TXT, ttl: other, flush: true, data: encode_txt(s.properties)? })
+    for ip in s.addresses {
+        let r = Record { name: s.hostname.clone(), kind: A, ttl: host, flush: true }
+        match ip {
+            .V4(v) => { for c in v.octets() { r.data.push(c) } }
+            .V6(v) => {
+                r.kind = AAAA
+                for c in v.octets() { r.data.push(c) }
+            }
+        }
+        p.answers.push(move r)
+    }
+    p
+}
+
+test "wire" {
+    let s = ServiceInfo.new("_http._tcp.local.", "A.B", "pc.local.", "127.0.0.1,::1", 80)?
+    let p = s.announcement()?
+    assert Packet.decode(p.encode()?)? == p
+}
+
+// Never split inside a resource record. Each chunk gets its own compression
+// dictionary. Query continuations carry known answers without the questions.
+priv fn fits(p: Packet, limit: u64) -> bool fails { Error } {
+    let bytes = p.encode() catch {
+        Error.TooLarge => return false
+        _ => ?
+    }
+    bytes.len() <= limit
+}
+
+priv fn append_record(mut p: Packet, section: u8, r: Record) {
+    if section == 0 { p.answers.push(r.clone()) }
+    else if section == 1 { p.authorities.push(r.clone()) }
+    else { p.additional.push(r.clone()) }
+}
+
+pub fn Packet.datagrams(p: Packet, limit: u64 = 9000) -> Vec<Vec<u8>> fails { Error } {
+    split_packet(p, limit, limit)?
+}
+
+priv fn split_packet(p: Packet, limit: u64, absolute: u64) -> Vec<Vec<u8>> fails { Error } {
+    if limit < 12 || limit > 9000 { fail .TooLarge }
+    let single = p.encode() catch { Error.TooLarge => [], _ => ? }
+    if !single.is_empty() && single.len() <= limit { return [move single] }
+    let out: Vec<Vec<u8>> = []
+    let base = Packet { response: p.response, id: p.id }
+    let part = base.clone()
+    for q in p.questions {
+        let trial = part.clone()
+        trial.questions.push(q.clone())
+        if !fits(trial, limit)? {
+            if part.questions.is_empty() { fail .TooLarge }
+            out.push(part.encode()?)
+            part = base.clone()
+            part.questions.push(q.clone())
+            if !fits(part, limit)? { fail .TooLarge }
+        } else { part = move trial }
+    }
+    if !p.authorities.is_empty() || p.id != 0 { base.questions = p.questions.clone() }
+    let section: u8 = 0
+    for records in [p.answers.clone(), p.authorities.clone(), p.additional.clone()] {
+        for r in records {
+            let trial = part.clone()
+            append_record(mut trial, section, r)
+            if fits(trial, limit)? {
+                part = move trial
+                continue
+            }
+            if !part.response && section == 0 { part.truncated = true }
+            if !part.answers.is_empty() || !part.authorities.is_empty() || !part.additional.is_empty() ||
+                (!part.questions.is_empty() && base.questions.is_empty()) {
+                out.push(part.encode()?)
+            }
+            part = base.clone()
+            append_record(mut part, section, r)
+            if !fits(part, absolute)? { fail .TooLarge }
+        }
+        section += 1
+    }
+    out.push(part.encode()?)
+    out
+}

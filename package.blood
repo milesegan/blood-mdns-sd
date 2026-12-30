@@ -1,0 +1,10 @@
+Package {
+    name: "mdns_sd"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "getifaddrs", "freeifaddrs", "if_nametoindex", "strnlen", "memmove",
+            "socket", "bind", "setsockopt", "poll", "sendto", "recvmsg", "calloc", "free", "memcpy", "close", "fcntl"
+        ]
+    }
+}

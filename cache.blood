@@ -1,0 +1,357 @@
+namespace mdns_sd
+
+@derive(Eq, Show)
+pub enum ServiceEvent {
+    SearchStarted(str)
+    ServiceFound(str, str)
+    ServiceResolved(ServiceInfo)
+    ServiceRemoved(str, str)
+    AddressesFound(str, Vec<std.sys.IpAddr>)
+    AddressesRemoved(str, Vec<std.sys.IpAddr>)
+    SearchStopped(str)
+    NameConflict(str)
+    SearchTimeout(str)
+}
+
+priv struct Entry {
+    record: Record
+    seen: u64
+    expires: u64
+    refresh_at: u64
+}
+
+priv struct Watch {
+    name: str
+    host: bool
+    live: bool
+    subtypes: bool = false
+    next: u64 = 0
+    interval: u64 = 1000
+    found: Vec<str> = []
+    resolved: Vec<ServiceInfo> = []
+    withdrawn: Vec<str> = []
+    missing_hosts: Vec<str> = []
+    addresses: Vec<std.sys.IpAddr> = []
+}
+
+pub struct Cache {
+    priv entries: Vec<Entry> = []
+    priv watches: Vec<Watch> = []
+    priv events: Vec<ServiceEvent> = []
+}
+
+priv fn equivalent(a: Record, b: Record) -> bool {
+    a.kind == b.kind && same(a.name, b.name) && same(a.target, b.target) &&
+        a.port == b.port && a.priority == b.priority && a.weight == b.weight && a.data == b.data
+}
+
+priv fn address(r: Record) -> Option<std.sys.IpAddr> {
+    let d = r.data
+    if r.kind == A && d.len() == 4 {
+        return .Some(.V4(std.sys.Ipv4Addr.from_octets([d[0], d[1], d[2], d[3]])))
+    }
+    if r.kind == AAAA && d.len() == 16 {
+        return .Some(.V6(std.sys.Ipv6Addr.from_octets([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]])))
+    }
+    .None
+}
+
+priv fn addresses(entries: [Entry], host: str) -> Vec<std.sys.IpAddr> {
+    let ips: Vec<std.sys.IpAddr> = []
+    for e in entries {
+        if same(e.record.name, host) {
+            if address(e.record) is .Some(ip) { ips.push(ip) }
+        }
+    }
+    ips
+}
+
+priv fn resolve(entries: [Entry], ptr: Record) -> Option<ServiceInfo> {
+    let parts = ptr.name.split("._sub.")
+    let s = ServiceInfo { ty: parts[parts.len() - 1].clone(), fullname: ptr.target.clone(), hostname: "", port: 0, other_ttl: ptr.ttl }
+    if parts.len() > 1 { s.subtype = ptr.name.clone() }
+    for e in entries {
+        let r = e.record
+        if !same(r.name, s.fullname) { continue }
+        if r.kind == SRV {
+            s.hostname = r.target.clone()
+            s.port = r.port
+            s.weight = r.weight
+            s.priority = r.priority
+            s.host_ttl = r.ttl
+        } else if r.kind == TXT {
+            s.properties = decode_txt(r.data) ?? []
+        }
+    }
+    if s.hostname.is_empty() { return .None }
+    s.addresses = addresses(entries, s.hostname)
+    if s.addresses.is_empty() { return .None }
+    .Some(move s)
+}
+
+priv fn refresh(mut w: Watch, entries: [Entry], mut events: Vec<ServiceEvent>) {
+    if w.host {
+        let ips = addresses(entries, w.name)
+        let added: Vec<std.sys.IpAddr> = []
+        let removed: Vec<std.sys.IpAddr> = []
+        for ip in ips { if !w.addresses.contains(ip) { added.push(ip) } }
+        for ip in w.addresses { if !ips.contains(ip) { removed.push(ip) } }
+        if !added.is_empty() { events.push(.AddressesFound(w.name.clone(), move added)) }
+        if !removed.is_empty() { events.push(.AddressesRemoved(w.name.clone(), move removed)) }
+        w.addresses = move ips
+        return
+    }
+    let found: Vec<str> = []
+    let resolved: Vec<ServiceInfo> = []
+    let withdrawn: Vec<str> = []
+    let missing: Vec<str> = []
+    for e in entries {
+        let r = e.record
+        if r.kind != PTR || !same(r.name, w.name) { continue }
+        found.push(r.target.clone())
+        if !w.found.contains(r.target) {
+            events.push(.ServiceFound(w.name.clone(), r.target.clone()))
+            w.next = 0
+            w.interval = 1000
+        }
+        if resolve(entries, r) is .Some(s) {
+            let info = s.clone()
+            if w.subtypes {
+                for sub in entries {
+                    let t = sub.record
+                    if t.kind == PTR && same(t.target, r.target) && t.name.contains("._sub.") {
+                        if !info.live_subtypes.contains(t.name) { info.live_subtypes.push(t.name.clone()) }
+                    }
+                }
+            }
+            if w.withdrawn.contains(r.target) { events.push(.ServiceFound(w.name.clone(), r.target.clone())) }
+            // Remaining TTL and ASCII case changes are refreshes, not new services.
+            let unchanged = for old in w.resolved {
+                if same(old.fullname, info.fullname) && same(old.hostname, info.hostname) &&
+                   old.port == info.port && old.priority == info.priority && old.weight == info.weight &&
+                   old.addresses == info.addresses && old.properties == info.properties &&
+                   old.live_subtypes == info.live_subtypes { break true }
+            } else { false }
+            if !unchanged { events.push(.ServiceResolved(info.clone())) }
+            resolved.push(move info)
+            continue
+        }
+        // A late SRV can reveal a new address lookup after browse backoff.
+        for entry in entries {
+            let srv = entry.record
+            if srv.kind == SRV && same(srv.name, r.target) && !srv.target.is_empty() {
+                if !w.missing_hosts.contains(srv.target) { w.next = 0; w.interval = 1000 }
+                if !missing.contains(srv.target) { missing.push(srv.target.clone()) }
+            }
+        }
+        if w.withdrawn.contains(r.target) {
+            withdrawn.push(r.target.clone())
+        } else {
+            for old in w.resolved {
+                if same(old.fullname, r.target) {
+                    // Keep querying while the PTR survives, but retire the stale endpoint.
+                    events.push(.ServiceRemoved(w.name.clone(), r.target.clone()))
+                    withdrawn.push(r.target.clone())
+                    w.next = 0
+                    w.interval = 1000
+                    break
+                }
+            }
+        }
+    }
+    for name in w.found {
+        if !found.contains(name) && !w.withdrawn.contains(name) { events.push(.ServiceRemoved(w.name.clone(), name.clone())) }
+    }
+    w.missing_hosts = move missing
+    w.withdrawn = move withdrawn
+    w.found = move found
+    w.resolved = move resolved
+}
+
+pub fn Cache.new() -> Cache { Cache {} }
+
+@derive(Eq, Copy)
+pub enum Search {
+    Browse
+    CacheOnly
+    Hostname
+}
+
+pub fn Cache.watch(mut c: Cache, name: str, mode: Search = .Browse, subtypes: bool = false) fails { Error } {
+    let host = mode == .Hostname
+    let live = mode != .CacheOnly
+    if host {
+        if !local_name(name) { fail .InvalidName }
+    } else if !same(name, META) { let _ = primary_type(name)? }
+    let b = std.bytes.Bytes.new()
+    write_name(mut b, name)?
+    if live { c.stop(name) }
+    let w = Watch { name: name.clone(), host: host, live: live, subtypes: subtypes }
+    c.events.push(.SearchStarted(name.clone()))
+    refresh(mut w, c.entries, mut c.events)
+    if live { c.watches.push(move w) }
+}
+
+pub fn Cache.stop(mut c: Cache, name: str) {
+    for i in 0..c.watches.len() {
+        if same(c.watches[i].name, name) {
+            let _ = c.watches.remove(i) ?? return
+            c.events.push(.SearchStopped(name.clone()))
+            return
+        }
+    }
+}
+
+pub fn Cache.drain(mut c: Cache) -> Vec<ServiceEvent> {
+    std.mem.replace(mut c.events, [])
+}
+
+pub fn Cache.expire(mut c: Cache, now_ms: u64) {
+    let initial = c.entries.len()
+    let i = initial
+    while i > 0 {
+        i -= 1
+        if c.entries[i].expires <= now_ms { let _ = c.entries.remove(i) ?? return }
+    }
+    if initial != c.entries.len() { notify(mut c) }
+}
+
+priv fn notify(mut c: Cache) {
+    for j in 0..c.watches.len() {
+        refresh(mut c.watches[j], c.entries, mut c.events)
+    }
+}
+
+priv fn entry(r: Record, now: u64) -> Entry {
+    let duration = r.ttl.to_u64() * 1000
+    let end = if duration > std.u64.MAX - now { std.u64.MAX } else { now + duration }
+    Entry { record: r.clone(), seen: now, expires: end, refresh_at: now + (end - now) * 4 / 5 }
+}
+
+priv fn store_record(mut entries: Vec<Entry>, r: Record, now: u64) {
+    if r.name.is_empty() || (r.kind != PTR && r.kind != TXT && r.kind != SRV && r.kind != A && r.kind != AAAA) { return }
+    let updated = false
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        let old = entries[i].record
+        if old.kind != r.kind || !same(old.name, r.name) { continue }
+        if equivalent(old, r) {
+            if r.ttl == 0 {
+                let _ = entries.remove(i) ?? return
+            } else {
+                // Preserve address order across refreshes.
+                let fresh = entry(r, now)
+                fresh.record.name = old.name.clone()
+                fresh.record.target = old.target.clone()
+                entries[i] = move fresh
+                updated = true
+            }
+        } else if r.ttl > 0 && r.flush {
+            if r.kind == SRV || r.kind == TXT {
+                let _ = entries.remove(i) ?? return
+            } else if now >= entries[i].seen && now - entries[i].seen >= 1000 &&
+                      entries[i].expires > now && entries[i].expires - now > 1000 {
+                // Give sibling addresses in the same RRset time to arrive.
+                entries[i].expires = now + 1000
+            }
+        }
+    }
+    if !updated && r.ttl > 0 && entries.len() < 4096 {
+        entries.push(entry(r, now))
+    }
+}
+
+pub fn Cache.ingest(mut c: Cache, p: Packet, now_ms: u64) {
+    if p.response {
+        for r in p.answers { store_record(mut c.entries, r, now_ms) }
+        for r in p.additional { store_record(mut c.entries, r, now_ms) }
+    }
+    c.expire(now_ms)
+    if p.response { notify(mut c) }
+}
+
+pub fn Cache.queries(mut c: Cache, now: u64) -> Vec<Packet> {
+    let packets: Vec<Packet> = []
+    // Refresh records independently of the exponential browse backoff.
+    for i in 0..c.entries.len() {
+        let e = c.entries[i]
+        if e.refresh_at > now || e.expires <= now || e.record.name.is_empty() { continue }
+        let active = false
+        for w in c.watches {
+            if !w.live { continue }
+            if same(w.name, e.record.name) || w.found.contains(e.record.name) { active = true }
+            for service in w.resolved {
+                if same(service.hostname, e.record.name) { active = true }
+            }
+        }
+        if active {
+            let q = Packet { questions: [Question { name: e.record.name.clone(), kind: e.record.kind }] }
+            if !packets.contains(q) { packets.push(move q) }
+        }
+        let step = e.record.ttl.to_u64() * 50
+        let next = if step >= e.expires - now { e.expires } else { now + step }
+        c.entries[i].refresh_at = next
+    }
+    for i in 0..c.watches.len() {
+        let w = c.watches[i]
+        if !w.live || w.next > now { continue }
+        let q = Packet {}
+        if w.host {
+            q.questions.push(Question { name: w.name.clone(), kind: A })
+            q.questions.push(Question { name: w.name.clone(), kind: AAAA })
+        } else {
+            q.questions.push(Question { name: w.name.clone() })
+            if !same(w.name, META) {
+                for name in w.found {
+                    let host = ""
+                    let txt = false
+                    for e in c.entries {
+                        if same(e.record.name, name) {
+                            if e.record.kind == SRV { host = e.record.target.clone() }
+                            if e.record.kind == TXT { txt = true }
+                        }
+                    }
+                    if host.is_empty() || !txt {
+                        packets.push(Packet { questions: [Question { name: name.clone(), kind: ANY }] })
+                    }
+                    if !host.is_empty() && addresses(c.entries, host).is_empty() {
+                        packets.push(Packet { questions: [Question { name: host.clone(), kind: A }, Question { name: host.clone(), kind: AAAA }] })
+                    }
+                }
+            }
+        }
+        // Send known answers only while at least half the original TTL remains.
+        for e in c.entries {
+            if e.expires <= now || q.answers.len() >= 8 { continue }
+            let remaining = (e.expires - now) / 1000
+            if remaining * 2 < e.record.ttl.to_u64() { continue }
+            for question in q.questions {
+                if question.kind == e.record.kind && same(question.name, e.record.name) {
+                    let known = e.record.clone()
+                    known.ttl = remaining.to_u32()
+                    known.flush = false
+                    q.answers.push(move known)
+                }
+            }
+        }
+        packets.push(move q)
+        let interval = w.interval
+        c.watches[i].next = if interval > std.u64.MAX - now { std.u64.MAX } else { now + interval }
+        if interval < 60000 { c.watches[i].interval = interval * 2 }
+    }
+    packets
+}
+
+test "cache lifecycle" {
+    let c = Cache.new()
+    let s = ServiceInfo.new("_http._tcp.local.", "Test", "pc.local.", "127.0.0.1,::1", 80)?
+    c.watch(s.ty)?
+    assert c.queries(0).len() == 1
+    c.ingest(s.announcement()?, 1)
+    let events = c.drain()
+    assert events.len() == 3
+    assert events[2] == .ServiceResolved(s.clone())
+    c.ingest(s.announcement(true)?, 2)
+    assert c.drain().len() == 1
+}

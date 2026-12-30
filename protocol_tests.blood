@@ -1,0 +1,225 @@
+namespace mdns_sd
+
+test "compress repeated owner and suffix" {
+    let p = Packet { questions: [Question { name: "a.local." }, Question { name: "b.local." }, Question { name: "a.local." }] }
+    let d = p.encode()?
+    assert d.len() == 39
+    assert d[27] == 192 && d[28] == 14
+    assert d[33] == 192 && d[34] == 12
+    assert Packet.decode(d)? == p
+}
+
+test "compression resets across response packets" {
+    let p = Packet { response: true }
+    for i in 0..42 {
+        p.answers.push(Record { name: "_http._tcp.local.", target: "Service $i._http._tcp.local.", kind: PTR, ttl: 4500 })
+    }
+    let chunks = p.datagrams(512)?
+    assert chunks.len() >= 2
+    let records: Vec<Record> = []
+    for bytes in chunks {
+        assert bytes.len() <= 512
+        let part = Packet.decode(bytes)?
+        assert part.response && !part.truncated && !part.answers.is_empty()
+        for r in part.answers { records.push(r.clone()) }
+    }
+    assert records == p.answers
+}
+
+test "known answer query continuation" {
+    let p = Packet { questions: [Question { name: "_http._tcp.local." }] }
+    for i in 0..32 {
+        p.answers.push(Record { name: "_http._tcp.local.", target: "Test $i._http._tcp.local.", kind: PTR, ttl: 2400 })
+    }
+    let parts = p.datagrams(180)?
+    assert parts.len() > 1
+    for i in 0..parts.len() {
+        let q = Packet.decode(parts[i])?
+        assert q.truncated == (i + 1 < parts.len())
+        assert q.questions.is_empty() == (i > 0)
+    }
+}
+
+test "large TXT stays whole as single oversized record" {
+    let props: Vec<TxtProperty> = []
+    for i in 0..4 { props.push(TxtProperty { key: "k$i", value: .Some(Vec.filled<u8>(220, 1)) }) }
+    let s = ServiceInfo.new("_http._tcp.local.", "Large", "pc.local.", "127.0.0.1", 80, props)?
+    let p = s.announcement()?
+    let parts = split_packet(p, 512, 8952)?
+    let seen = false
+    for bytes in parts {
+        let part = Packet.decode(bytes)?
+        assert !part.answers.is_empty()
+        if bytes.len() > 512 {
+            assert part.answers.len() == 1 && part.answers[0].kind == TXT
+            assert decode_txt(part.answers[0].data)? == props
+            seen = true
+        }
+    }
+    assert seen
+}
+
+test "negative host replies include the actual address bitmap" {
+    let s = ServiceInfo.new("_http._tcp.local.", "A", "h.local.", "127.0.0.1", 10)?
+    let kinds: Vec<u16> = [AAAA, SVCB, HTTPS]
+    for kind in kinds {
+        let q = Packet { questions: [Question { name: "H.LOCAL.", kind: kind }] }
+        let p = response(s, q, false)?
+        assert p.answers.len() == 1 && p.answers[0].kind == NSEC
+        assert p.answers[0].data == [0,1,64]
+        assert Packet.decode(p.encode()?)? == p
+    }
+}
+
+test "known answers suppress at half TTL" {
+    let s = sample()?
+    let q = Packet { questions: [Question { name: s.ty.clone() }], answers: [s.announcement()?.answers[0].clone()] }
+    q.answers[0].ttl = 2250
+    assert response(s, q, false)?.answers.is_empty()
+    q.answers[0].ttl = 2249
+    assert response(s, q, false)?.answers.len() == 1
+}
+
+test "name conflict suffixes and UTF-8 label limit" {
+    assert renamed("box-2.local.", true) == "box-3.local."
+    assert renamed("A\\.B (9)._http._tcp.local.", false) == "A\\.B (10)._http._tcp.local."
+    assert renamed("foo.local.", true) == "foo-2.local."
+    let prefix = ""
+    for _ in 0..21 { prefix.push("茶") }
+    let name = renamed("$prefix._http._tcp.local.", false)
+    assert instance_name_unescaped(name).len() <= 63
+    assert name.ends_with(" (2)._http._tcp.local.")
+}
+
+test "simultaneous probe order depends on sorted RDATA" {
+    let s = sample()?
+    let p = s.announcement()?
+    let q = p.clone()
+    q.answers[2].port += 1
+    assert loses_probe(p.answers, q.answers, s.fullname)?
+    assert !loses_probe(q.answers, p.answers, s.fullname)?
+    assert !loses_probe(p.answers, p.answers, s.hostname)?
+    assert disputed(p.answers, q.answers, s.fullname)
+    q.answers[2].ttl = 0
+    assert !disputed(p.answers, q.answers, s.fullname)
+}
+
+priv fn fixture_link(index: u32, ip: str) -> Link fails { Error } {
+    let v = std.sys.IpAddr.parse(ip) ?? fail .InvalidAddress
+    let iface = Interface { name: "en$index", index: index, addresses: [v], masks: [[255,255,255,0]] }
+    Link { iface: move iface, v4: 42 }
+}
+
+test "registration and known answers stay on their own interface" {
+    let a = fixture_link(1, "192.0.2.1")?
+    let b = fixture_link(2, "198.51.100.1")?
+    let s = sample()?
+    let local = localize(s, a)
+    assert local.addresses.len() == 1
+    assert localize(s, b).addresses.is_empty()
+    a.cache.watch(s.ty)?
+    b.cache.watch(s.ty)?
+    a.cache.ingest(local.announcement()?, 0)
+    assert a.cache.queries(0)[0].answers.len() == 1
+    assert b.cache.queries(0)[0].answers.is_empty()
+    s.addresses.clear()
+    s.interfaces = [IfKind.IndexV4(2)]
+    assert localize(s, a).addresses.is_empty()
+    assert localize(s, b).addresses == b.iface.addresses
+}
+
+test "IPv6 scoped destination and link-local filtering" {
+    let addr = group(true, 5353, 12)
+    assert addr.scope_id() == 12
+    assert addr.ip().text() == "ff02::fb"
+    let a = fixture_link(12, "192.0.2.1")?
+    a.v6 = 43
+    a.iface.addresses.push(std.sys.IpAddr.parse("fe80::1234")?)
+    a.iface.addresses.push(std.sys.IpAddr.parse("2001:db8::1234")?)
+    let s = sample()?
+    s.addresses.clear()
+    s.link_local_only = true
+    assert localize(s, a).addresses == [std.sys.IpAddr.parse("fe80::1234")?]
+}
+
+test "cache updates live subtypes without changing the instance" {
+    let s = sample()?
+    let c = Cache.new()
+    c.watch(s.ty, .Browse, true)?
+    c.ingest(s.announcement()?, 100)
+    let events = c.drain()
+    let .ServiceResolved(info) = events[2] else { assert false; return }
+    assert info.live_subtypes == [s.subtype.clone()]
+    let goodbye = s.announcement(true)?
+    c.ingest(Packet { response: true, answers: [goodbye.answers[1].clone()] }, 200)
+    let changes = c.drain()
+    assert changes.len() == 1
+    let .ServiceResolved(next) = changes[0] else { assert false; return }
+    assert next.live_subtypes.is_empty()
+}
+
+test "alias and host info records round trip" {
+    let p = Packet { response: true, answers: [
+        Record { kind: CNAME, name: "alias.local.", target: "box.local.", ttl: 10 },
+        Record { kind: HINFO, name: "box.local.", data: [1,65,1,66], ttl: 10 }
+    ] }
+    assert Packet.decode(p.encode()?)? == p
+}
+
+test "case insensitive hostname watch" {
+    let c = Cache.new()
+    c.watch("PC.LOCAL.", .Hostname)?
+    c.ingest(sample()?.announcement()?, 1)
+    let events = c.drain()
+    assert events.len() == 2
+    assert events[1] is .AddressesFound(_, _)
+}
+
+test "multicast response rate limit separates families and probe defense" {
+    let recent: Vec<Recent> = []
+    let p = sample()?.announcement()?
+    let rr = p.answers.clone()
+    rate_limit(mut recent, mut rr, false, 100, 1000)
+    assert rr.len() == p.answers.len()
+    rate_limit(mut recent, mut rr, true, 110, 1000)
+    assert rr.len() == p.answers.len()
+    rate_limit(mut recent, mut rr, false, 120, 250)
+    assert rr.is_empty()
+    rr = p.answers.clone()
+    rate_limit(mut recent, mut rr, false, 350, 250)
+    assert rr.len() == p.answers.len()
+    rate_limit(mut recent, mut rr, false, 1100, 1000)
+    assert rr.is_empty()
+}
+
+test "fast re-registration cancels delayed goodbye" {
+    let link = fixture_link(1, "192.0.2.1")?
+    let s = sample()?
+    install(mut link, s, 1000)
+    let item = link.services.pop()?
+    link.withdrawals.push(Withdrawal { item: move item, due: 1200 })
+    install(mut link, s, 1100)
+    assert link.withdrawals.is_empty()
+    assert link.services.len() == 1
+}
+
+test "unrelated PTR filtered while subtype-only answer accepted" {
+    let c = Cache.new()
+    let s = sample()?
+    assert !interested(c, s.announcement()?)
+    c.watch(s.ty)?
+    let p = Packet { response: true, answers: [s.announcement()?.answers[1].clone()] }
+    assert interested(c, p)
+}
+
+test "cache-only browse terminates without scheduling queries" {
+    let st = State { options: Options {}, loop4: true, loop6: true }
+    st.links.push(fixture_link(2, "192.0.2.1")?)
+    let s = sample()?
+    st.links[0].cache.ingest(s.announcement()?, now_ms())
+    start_search(mut st, SearchSpec { name: s.ty.clone(), mode: .CacheOnly, subtypes: true, deadline: std.u64.MAX })?
+    assert st.events.len() == 4
+    assert st.events[3].event == .SearchStopped(s.ty.clone())
+    assert st.links[0].cache.watches.is_empty()
+    assert st.searches.is_empty()
+}

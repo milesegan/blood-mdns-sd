@@ -1,0 +1,44 @@
+namespace integration.conflicts
+
+pub fn main() fails { mdns_sd.Error } {
+    provide { mdns_sd.Multicast } {
+        let opts = mdns_sd.Options { port: 15363, ipv6: false }
+        let first = mdns_sd.ServiceDaemon.new(opts)?
+        defer mdns_sd.ServiceDaemon.shutdown(move first)
+        let second = mdns_sd.ServiceDaemon.new(opts)?
+        defer mdns_sd.ServiceDaemon.shutdown(move second)
+        let browser = mdns_sd.ServiceDaemon.new(opts)?
+        defer mdns_sd.ServiceDaemon.shutdown(move browser)
+        let ty = "_collision._tcp.local."
+        let s = mdns_sd.ServiceInfo.new(ty, "Test", "box.local.", "127.0.0.1", 8123)?
+        let t = mdns_sd.ServiceInfo.new(ty, "Test", "box.local.", "127.0.0.2", 8123)?
+        let _ = second.monitor()
+        first.register(s, false)?
+        let _ = first.poll(0)?
+        second.register(t)?
+        browser.browse(ty)?
+        let start = std.perf.now_ns()
+        let original = false
+        let renamed = false
+        let changes: u64 = 0
+        while std.perf.now_ns() - start < 6000000000 {
+            let _ = first.poll(5)?
+            let _ = second.poll(5)?
+            for e in second.monitor() {
+                if e is .NameChange(_, _, _) { changes += 1 }
+            }
+            for e in browser.poll(10)? {
+                if e is .ServiceResolved(info) {
+                    if info.fullname == s.fullname && info.hostname == s.hostname { original = true }
+                    if info.fullname == "Test (2).$ty" && info.hostname == "box-2.local." && !renamed {
+                        renamed = second.unregister(t.fullname)?
+                    }
+                }
+                if e is .ServiceRemoved(_, name) {
+                    if original && renamed && changes >= 2 && name == "Test (2).$ty" { return }
+                }
+            }
+        }
+        fail .Network
+    }
+}

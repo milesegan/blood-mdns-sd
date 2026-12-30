@@ -1,0 +1,101 @@
+namespace mdns_sd
+
+test "packet info uses the IPv4 header destination on both ABIs" {
+    // ipi_spec_dst is the interface address, ipi_addr is the mDNS group.
+    let darwin: Vec<u8> = [
+        24,0,0,0, 0,0,0,0, 26,0,0,0,
+        3,0,0,0, 192,0,2,10, 224,0,0,251
+    ]
+    let linux: Vec<u8> = [
+        28,0,0,0,0,0,0,0, 0,0,0,0, 8,0,0,0,
+        3,0,0,0, 192,0,2,10, 224,0,0,251, 0,0,0,0
+    ]
+    let dst = std.sys.IpAddr.parse("224.0.0.251")?
+    assert destination_ip(darwin, true, false) == .Some(dst)
+    assert destination_ip(linux, false, false) == .Some(dst)
+    assert destination_ip(linux, false, true) == .None
+    for i in 0..28 { assert destination_ip(linux[0..i], false, false) == .None }
+    for i in 0..24 { assert destination_ip(darwin[0..i], true, false) == .None }
+}
+
+test "IPv6 packet info follows aligned unrelated control messages" {
+    let darwin: Vec<u8> = [
+        13,0,0,0, 1,0,0,0, 1,0,0,0, 42,0,0,0,
+        32,0,0,0, 41,0,0,0, 46,0,0,0,
+        255,2,0,0,0,0,0,0,0,0,0,0,0,0,0,251, 7,0,0,0
+    ]
+    let linux: Vec<u8> = [
+        17,0,0,0,0,0,0,0, 1,0,0,0, 1,0,0,0, 42,0,0,0,0,0,0,0,
+        36,0,0,0,0,0,0,0, 41,0,0,0, 50,0,0,0,
+        255,2,0,0,0,0,0,0,0,0,0,0,0,0,0,251, 7,0,0,0
+    ]
+    let dst = std.sys.IpAddr.parse("ff02::fb")?
+    assert destination_ip(darwin, true, true) == .Some(dst)
+    assert destination_ip(linux, false, true) == .Some(dst)
+    assert destination_ip(linux, false, false) == .None
+    for i in 0..linux.len() { assert destination_ip(linux[0..i], false, true) == .None }
+    for i in 0..darwin.len() { assert destination_ip(darwin[0..i], true, true) == .None }
+}
+
+test "invalid control lengths cannot grant multicast treatment" {
+    let short: Vec<u8> = [12,0,0,0,0,0,0,0,26,0,0,0]
+    assert destination_ip(short, true, false) == .None
+    assert destination_ip(Vec.filled<u8>(64, 255), false, false) == .None
+    assert destination_ip(Vec.filled<u8>(64, 0), true, true) == .None
+}
+
+test "IPv4 distinguishes direct unicast from link multicast" {
+    let iface = fixture_link(3, "192.0.2.1")?.iface
+    let here = iface.addresses[0]
+    let local = std.sys.IpAddr.parse("192.0.2.17")?
+    let remote = std.sys.IpAddr.parse("198.51.100.2")?
+    let dst = std.sys.IpAddr.parse("224.0.0.251")?
+    assert receive_route(iface, local, here) == .Some(.Direct)
+    assert receive_route(iface, remote, here) == .None
+    assert receive_route(iface, local, dst) == .Some(.Group)
+    assert receive_route(iface, remote, dst) == .Some(.MulticastOnly)
+    assert receive_route(iface, remote, std.sys.IpAddr.parse("224.0.0.252")?) == .None
+}
+
+test "IPv6 accepts link-local unicast and separates other prefixes" {
+    let here = std.sys.IpAddr.parse("2001:db8:1::1")?
+    let iface = Interface { index: 3, name: "test", addresses: [here], masks: [
+        [255,255,255,255,255,255,255,255,0,0,0,0,0,0,0,0]
+    ] }
+    let local = std.sys.IpAddr.parse("2001:db8:1::2")?
+    let remote = std.sys.IpAddr.parse("2001:db8:2::2")?
+    let dst = std.sys.IpAddr.parse("ff02::fb")?
+    assert receive_route(iface, local, here) == .Some(.Direct)
+    assert receive_route(iface, std.sys.IpAddr.parse("fe80::7")?, here) == .Some(.Direct)
+    assert receive_route(iface, remote, here) == .None
+    assert receive_route(iface, remote, dst) == .Some(.MulticastOnly)
+    assert receive_route(iface, local, dst) == .Some(.Group)
+    assert receive_route(iface, remote, std.sys.IpAddr.parse("ff05::fb")?) == .None
+}
+
+test "off-prefix replies stay multicast even with QU or a legacy source port" {
+    let q = Question { name: META, unicast: true }
+    assert !unicast_reply(.MulticastOnly, false, q)
+    assert !unicast_reply(.MulticastOnly, true, q)
+    assert unicast_reply(.Group, false, q)
+    q.unicast = false
+    assert !unicast_reply(.Group, false, q)
+    assert unicast_reply(.Direct, false, q)
+}
+
+test "destination filtering precedes cache changes" {
+    provide { Multicast } {
+        let st = State { options: Options { unsolicited: true }, loop4: true, loop6: true }
+        let link = fixture_link(3, "192.0.2.1")?
+        let local = link.iface.addresses[0]
+        st.links.push(move link)
+        let peer = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("198.51.100.8")?, 5353)
+        let data = sample()?.announcement()?.encode()?
+        let msg = Incoming { link: 0, peer: peer, destination: local, data: move data }
+        receive(mut st, msg, 0)?
+        assert st.links[0].cache.entries.is_empty()
+        msg.destination = group(false, 5353, 3).ip()
+        receive(mut st, msg, 1)?
+        assert !st.links[0].cache.entries.is_empty()
+    }
+}
