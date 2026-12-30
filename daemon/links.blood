@@ -51,6 +51,11 @@ priv struct Limit {
 }
 
 priv fn retire(mut st: State, i: u64) needs { Runtime } requires i < st.links.len() {
+    // Drain link-local events through the normal lifecycle filter before
+    // detaching the link. Only the daemon owns search start/stop events.
+    st.links[i].cache.entries.clear()
+    notify(mut st.links[i].cache)
+    collect_events(mut st, i)
     st.links.swap(i, st.links.len() - 1)
     let link = st.links.pop_linear() ?? return
     defer close_link(move link)
@@ -58,12 +63,6 @@ priv fn retire(mut st: State, i: u64) needs { Runtime } requires i < st.links.le
     while !link.services.is_empty() {
         let item = link.services.pop() ?? break
         goodbye(link, item, st.options.port, mut st.metrics) catch { err => report(mut st, .Error(err)) }
-    }
-    link.cache.entries.clear()
-    notify(mut link.cache)
-    let pending = link.cache.drain()
-    for event in move pending {
-        st.events.push(scoped(link.iface.index, move event))
     }
 }
 
@@ -93,14 +92,21 @@ priv fn rescan(mut st: State, force: bool) needs { Runtime } fails { Error } {
         for j in 0..st.links.len() {
             if st.links[j].iface != iface { continue }
             existing = true
+            let recovered = false
             // Retry a failed family independently, keeping the other socket and its cache.
             if st.links[j].v4.is_none() && enabled(st, iface, false) {
                 release_socket(std.mem.replace(mut st.links[j].v4, acquire(mut st.last_open_error, iface, false, st.options.port, st.loop4)))
-                if st.links[j].v4.is_some() { for s in st.registrations { install(mut st.links[j], s, now) } }
+                if st.links[j].v4.is_some() { recovered = true }
             }
             if st.links[j].v6.is_none() && enabled(st, iface, true) {
                 release_socket(std.mem.replace(mut st.links[j].v6, acquire(mut st.last_open_error, iface, true, st.options.port, st.loop6)))
-                if st.links[j].v6.is_some() { for s in st.registrations { install(mut st.links[j], s, now) } }
+                if st.links[j].v6.is_some() { recovered = true }
+            }
+            if recovered {
+                for k in 0..st.registrations.len() {
+                    let changes = install(mut st.links[j], st.registrations[k], now)
+                    report_changes(mut st, iface.index, move changes)
+                }
             }
         }
         if existing { continue }
@@ -116,7 +122,10 @@ priv fn rescan(mut st: State, force: bool) needs { Runtime } fails { Error } {
         if link.v4.is_none() && link.v6.is_none() { close_link(move link); continue }
         apply_limits(mut link, st.limits)
 
-        for s in st.registrations { install(mut link, s, now) }
+        for k in 0..st.registrations.len() {
+            let changes = install(mut link, st.registrations[k], now)
+            report_changes(mut st, iface.index, move changes)
+        }
         for w in st.searches {
             link.cache.watch(w.name, w.mode, w.subtypes) catch { err => { close_link(move link); fail .Name(err) } }
         }

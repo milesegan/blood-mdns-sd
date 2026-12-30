@@ -42,20 +42,31 @@ priv fn receive(mut st: State, msg: Incoming, now: u64) needs { Runtime } fails 
     }
     conflict(mut st, i, p, now, is_v6(msg.peer.ip()))?
     // Collect continuation packets from the same source for up to 450 ms.
-    if p.questions.is_empty() {
+    if p.questions.is_empty() || p.truncated {
         for j in 0..st.links[i].pending.len() {
-            if st.links[i].pending[j].route != route || !st.links[i].pending[j].packet.truncated || st.links[i].pending[j].peer != msg.peer { continue }
-            for answer in p.answers {
-                if st.links[i].pending[j].packet.answers.len() < 512 {
-                    st.links[i].pending[j].packet.answers.push(answer.clone())
-                }
+            let pending = st.links[i].pending[j]
+            if pending.phase != .Collecting || pending.due <= now || pending.route != route ||
+               pending.peer != msg.peer || pending.packet.id != p.id { continue }
+            // A new truncated question starts another list even if the last
+            // fragment of the preceding list never arrived.
+            if !p.questions.is_empty() {
+                st.links[i].pending[j].phase = .Scheduled
+                break
             }
+            for answer in p.answers {
+                if st.links[i].pending[j].packet.answers.len() >= 512 { break }
+                st.links[i].pending[j].packet.answers.push(answer.clone())
+            }
+            if !p.truncated { st.links[i].pending[j].phase = .Scheduled }
             return
         }
-    } else if p.truncated || (route != .Direct && msg.peer.port() == st.options.port && shared_question(st.links[i], p)) {
+        if p.questions.is_empty() { return }
+    }
+    if p.truncated || (route != .Direct && msg.peer.port() == st.options.port && shared_question(st.links[i], p)) {
         if st.links[i].pending.len() < 32 {
-            let delay: u64 = if p.truncated { 450 } else { 10 + Jitter.sample() % 40 }
-            st.links[i].pending.push(Pending { route: route, packet: move p, peer: msg.peer, due: now + delay })
+            let phase: ReplyPhase = if p.truncated { .Collecting } else { .Scheduled }
+            let delay: u64 = match phase { .Collecting => 450, .Scheduled => 10 + Jitter.sample() % 40 }
+            st.links[i].pending.push(Pending { phase: phase, route: route, packet: move p, peer: msg.peer, due: now + delay })
         }
     } else {
         respond(mut st, i, p, msg.peer, route)?

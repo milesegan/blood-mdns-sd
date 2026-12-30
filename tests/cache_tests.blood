@@ -290,3 +290,16 @@ test "reversed address renewal at expiry does not repeat resolution" {
     c.expire(240000)
     assert c.drain() == [ServiceEvent.ServiceRemoved(s.ty.clone(), s.fullname.clone())]
 }
+
+test "live subtypes must belong to the resolved service type" {
+    let c = Cache.new()
+    let s = sample()?
+    c.watch(s.ty, .Browse, true)?
+    c.ingest(s.announcement()?, 0)
+    let _ = c.drain()
+    let wrong = Record { name: "_printer._sub._ssh._tcp.local.", ttl: 1, data: .Ptr(s.fullname.clone()) }
+    c.ingest(Packet { response: true, additional: [move wrong] }, 1)
+    assert c.drain().is_empty()
+    c.expire(1001)
+    assert c.drain().is_empty()
+}

@@ -99,7 +99,9 @@ priv fn refresh(mut w: Watch, entries: [Entry], owners: Map<u64, u64>, mut event
             if w.subtypes {
                 for sub in entries {
                     let t = sub.record
-                    if t.kind() == PTR && same(target(t), target(r)) && subtype_offset(t.name) > 0 {
+                    if t.kind() != PTR || !same(target(t), target(r)) { continue }
+                    let start = subtype_offset(t.name)
+                    if start > 0 && same(t.name[start..t.name.len()], info.service_type) {
                         if !info.live_subtypes.contains(t.name) { info.live_subtypes.push(t.name.clone()) }
                     }
                 }

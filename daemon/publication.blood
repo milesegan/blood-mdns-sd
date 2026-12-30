@@ -13,6 +13,8 @@ priv struct Publication {
 @derive(Copy, Eq, Show)
 priv enum Phase {
     Probing(ProbeCount)
+    // All probes succeeded. Wait one final probe interval before announcing.
+    Settling
     Ready
     Updating
     Repeating
@@ -22,7 +24,7 @@ priv enum Phase {
 priv fn active(p: Publication) -> bool {
     match p.phase {
         .Probing(_) => false
-        .Ready => false
+        .Ready | .Settling => false
         .Updating => true
         .Repeating => true
         .Established => true
@@ -55,7 +57,9 @@ pub fn ServiceDaemon.register(mut d: ServiceDaemon, info: Registration) needs { 
         for item in d.state.links[i].services {
             if same(item.original, s.fullname) { previous = .Some(item.clone()); break }
         }
-        install(mut d.state.links[i], s, now_ms())
+        let changes = install(mut d.state.links[i], s, now_ms())
+        let zone = d.state.links[i].iface.index
+        report_changes(mut d.state, zone, move changes)
         if previous is .Some(old) {
             goodbye(d.state.links[i], old, d.state.options.port, mut d.state.metrics)?
         }
@@ -64,24 +68,18 @@ pub fn ServiceDaemon.register(mut d: ServiceDaemon, info: Registration) needs { 
 }
 
 pub fn ServiceDaemon.unregister(mut d: ServiceDaemon, fullname: str) -> bool needs { Runtime } fails { Error } {
-    let removed = false
-    let name = fullname.clone()
-    for link in d.state.links {
-        for s in link.services { if same(s.info.fullname, fullname) { name = s.original.clone() } }
-    }
-    for original in d.state.registrations {
-        if same(original.fullname, fullname) { name = original.fullname.clone(); break }
-    }
-    for i in 0..d.state.registrations.len() {
-        if same(d.state.registrations[i].fullname, name) {
+    // Only the original registration key is stable. A link-local alias may
+    // also be another publisher's key, even after that publisher is gone.
+    let removed = for i in 0..d.state.registrations.len() {
+        if same(d.state.registrations[i].fullname, fullname) {
             let _ = d.state.registrations.remove(i) ?? fail .Invariant
-            removed = true
-            break
+            break true
         }
-    }
+    } else { false }
+    if !removed { return false }
     for i in 0..d.state.links.len() {
         for j in 0..d.state.links[i].services.len() {
-            if same(d.state.links[i].services[j].original, name) {
+            if same(d.state.links[i].services[j].original, fullname) {
                 let s = d.state.links[i].services.remove(j) ?? fail .Invariant
                 goodbye(d.state.links[i], s, d.state.options.port, mut d.state.metrics)?
                 if active(s) {
@@ -91,35 +89,84 @@ pub fn ServiceDaemon.unregister(mut d: ServiceDaemon, fullname: str) -> bool nee
             }
         }
     }
-    removed
+    true
 }
 
-priv fn install(mut link: Link, s: Registration, now: u64) needs { Jitter } {
+priv fn report_changes(mut st: State, zone: u32, move changes: Vec<(str, str)>) {
+    for (original, replacement) in move changes {
+        st.metrics.conflicts += 1
+        st.events.push(.NameConflict(zone, original.clone()))
+        report(mut st, .NameChange(move original, move replacement, zone))
+    }
+}
+
+priv fn install(mut link: Link, s: Registration, now: u64) -> Vec<(str, str)> needs { Jitter } {
+    let changes: Vec<(str, str)> = []
     // A delayed goodbye must never remove a fresh registration of the same name.
     let n = link.withdrawals.len()
     while n > 0 {
         n -= 1
         if same(link.withdrawals[n].item.original, s.fullname) {
-            let _ = link.withdrawals.remove(n) ?? return
+            let _ = link.withdrawals.remove(n) ?? return []
         }
     }
     let info = localize(s, link)
     let phase: Phase = if s.requires_probe { .Probing(3) } else { .Ready }
+    let earliest = now
     for i in 0..link.services.len() {
         if same(link.services[i].original, s.fullname) {
-            let previous = link.services.remove(i) ?? return
+            let previous = link.services[i]
             info.fullname = previous.info.fullname.clone()
             if same(previous.host, s.hostname) { info.hostname = previous.info.hostname.clone() }
-            if active(previous) && same(previous.host, s.hostname) { phase = .Updating }
+            if !active(previous) && previous.info == info && same(previous.host, s.hostname) {
+                // Repeating an unchanged registration must not undo a probe
+                // or move the deadline, even during the final quiet interval.
+                return []
+            }
+            // A conflict forces a fresh probe cycle even for a registration
+            // that skipped its initial probes. Keep the backoff on updates.
+            match previous.phase {
+                .Probing(_) | .Settling => {
+                    phase = .Probing(3)
+                    earliest = previous.next
+                }
+                .Ready => ()
+                .Updating | .Repeating | .Established => {
+                    if same(previous.host, s.hostname) { phase = .Updating }
+                }
+            }
+            let _ = link.services.remove(i) ?? return []
             break
         }
     }
-    if info.addresses.is_empty() { return }
+    if info.addresses.is_empty() { return [] }
+    // A previous conflict can already have claimed the requested name.
     for existing in link.services {
-        if same(existing.host, s.hostname) { info.hostname = existing.info.hostname.clone() }
+        if same(existing.info.fullname, info.fullname) {
+            info.fullname = available_name(link, info.fullname, false)
+            changes.push((s.fullname.clone(), info.fullname.clone()))
+            phase = .Probing(3)
+            break
+        }
     }
-    let jitter = if phase is .Probing(_) { Jitter.sample() % 251 } else { 0 }
-    link.services.push(Publication { info: move info, original: s.fullname.clone(), host: s.hostname.clone(), phase: phase, next: now + jitter })
+    let shared = for existing in link.services {
+        if same(existing.host, s.hostname) { break Option.Some(existing.info.hostname.clone()) }
+    } else { Option.None }
+    if move shared is .Some(hostname) {
+        info.hostname = move hostname
+    } else {
+        for existing in link.services {
+            if !same(existing.info.hostname, info.hostname) { continue }
+            info.hostname = available_name(link, info.hostname, true)
+            changes.push((s.hostname.clone(), info.hostname.clone()))
+            phase = .Probing(3)
+            break
+        }
+    }
+    let next = if phase is .Probing(_) { now + Jitter.sample() % 251 } else { now }
+    if earliest > next { next = earliest }
+    link.services.push(Publication { info: move info, original: s.fullname.clone(), host: s.hostname.clone(), phase: phase, next: next })
+    changes
 }
 
 // A replacement retains its unique SRV/TXT records via cache flush. Withdraw
@@ -208,12 +255,12 @@ priv fn publish(mut st: State, i: u64, j: u64, now: u64) needs { Runtime } fails
     let info = item.info
     if item.phase is .Probing(n) {
         st.metrics.probes += 1
-        st.links[i].services[j].phase = if n == 1 { .Ready } else { .Probing(ProbeCount(n - 1)) }
+        st.links[i].services[j].phase = if n == 1 { .Settling } else { .Probing(ProbeCount(n - 1)) }
         st.links[i].services[j].next = now + 250
     } else {
         st.metrics.announcements += 1
         let ttl = if info.host_ttl < info.other_ttl { info.host_ttl } else { info.other_ttl }
-        let first = item.phase == .Ready || item.phase == .Updating
+        let first = !active(item) || item.phase == .Updating
         let delay: u64 = if first { 1000 } else { ttl.to_u64() * 800 }
         let name = info.fullname.clone()
         st.links[i].services[j].phase = if first { .Repeating } else { .Established }

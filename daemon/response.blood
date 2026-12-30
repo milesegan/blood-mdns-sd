@@ -6,7 +6,13 @@ priv struct Recent {
     v6: bool
 }
 
+// Only Collecting accepts questionless known-answer packets. The final
+// continuation seals the list without changing the response deadline.
+@derive(Copy, Eq)
+priv enum ReplyPhase { Collecting, Scheduled }
+
 priv struct Pending {
+    phase: ReplyPhase
     route: Route
     packet: Packet
     peer: std.sys.SocketAddr

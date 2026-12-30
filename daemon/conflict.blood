@@ -40,6 +40,18 @@ priv fn renamed(name: str, host: bool) -> str ensures { next => next != name } {
     "$prefix$ending$rest"
 }
 
+priv fn available_name(link: Link, name: str, host: bool) -> str {
+    let next = renamed(name, host)
+    loop {
+        let taken = for other in link.services {
+            if same(next, other.info.hostname) || same(next, other.info.fullname) ||
+               same(next, other.host) || same(next, other.original) { break true }
+        } else { false }
+        if !taken { return next }
+        next = renamed(next, host)
+    }
+}
+
 priv fn compare_bytes(a: Vec<u8>, b: Vec<u8>) -> Ordering {
     for i in 0..a.len() {
         if i >= b.len() || a[i] > b[i] { return .Greater }
@@ -136,15 +148,7 @@ priv fn conflict(mut st: State, i: u64, packet: Packet, now: u64, v6: bool) need
                 }
                 break
             }
-            let next = renamed(name, host)
-            loop {
-                let taken = for other in st.links[i].services {
-                    if same(next, other.info.hostname) || same(next, other.info.fullname) ||
-                       same(next, other.host) || same(next, other.original) { break true }
-                } else { false }
-                if !taken { break }
-                next = renamed(next, host)
-            }
+            let next = available_name(st.links[i], name, host)
             for k in 0..st.links[i].services.len() {
                 if host {
                     if !same(st.links[i].services[k].info.hostname, name) { continue }

@@ -245,3 +245,136 @@ test "a partial probe cannot count as one complete probe" {
         assert d.get_metrics().probes == 1
     }
 }
+
+test "rapid link retirement never restarts a running browse" {
+    provide { Simulated } {
+        let d = ServiceDaemon.new()?
+        defer ServiceDaemon.shutdown(move d)
+        let ty = "_http._tcp.local."
+        d.browse(ty)?
+        d.disable_interface(.IPv4)?
+        d.enable_interface(.IPv4)?
+        d.disable_interface(.IPv4)?
+        d.stop_browse(ty)
+        assert d.poll(0)? == [Event.SearchStarted(ty.clone()), Event.SearchStopped(ty)]
+    }
+}
+
+test "a late registration cannot take another publisher's conflict alias" {
+    provide { Simulated } {
+        let d = ServiceDaemon.new()?
+        defer ServiceDaemon.shutdown(move d)
+        let s = Registration.new(service_type: "_http._tcp.local.", instance: "Box", hostname: "box.local.", port: 80, probe: false)?
+        d.register(s)?
+        tick(mut d.state, 0)?
+        s.set_port(88)
+        let remote = s.announcement()?
+        conflict(mut d.state, 0, remote, 0, false)?
+        conflict(mut d.state, 0, remote, 1, false)?
+        let other = Registration.new(service_type: s.ty, instance: "Box (2)", hostname: s.hostname, port: 81)?
+        d.monitor()
+        d.register(other)?
+        assert d.state.events.contains(.Monitor(.NameChange(other.fullname.clone(), "Box (3)._http._tcp.local.", 7)))
+        assert d.state.links[0].services[0].info.fullname == other.fullname
+        assert d.state.links[0].services[1].info.fullname == "Box (3)._http._tcp.local."
+        assert d.unregister(other.fullname)?
+        assert !d.unregister(other.fullname)?
+        assert d.state.links[0].services[0].original == s.fullname
+    }
+}
+
+test "an update cannot bypass conflict probing even with initial probing disabled" {
+    provide { Simulated } {
+        let d = ServiceDaemon.new()?
+        defer ServiceDaemon.shutdown(move d)
+        let s = Registration.new(service_type: "_http._tcp.local.", instance: "Box", hostname: "box.local.", port: 80, probe: false)?
+        d.register(s)?
+        tick(mut d.state, 0)?
+        s.set_port(88)
+        let remote = s.announcement()?
+        conflict(mut d.state, 0, remote, 0, false)?
+        conflict(mut d.state, 0, remote, 1, false)?
+        s.set_port(81)
+        d.register(s)?
+        tick(mut d.state, 250)?
+        assert d.get_metrics().announcements == 1 && d.get_metrics().probes == 0
+        for i in 0..3 { tick(mut d.state, 251 + i * 250)? }
+        assert d.get_metrics().probes == 3 && d.get_metrics().announcements == 1
+        tick(mut d.state, 1001)?
+        assert d.get_metrics().announcements == 2
+    }
+}
+
+test "identical registrations cannot starve probing or shorten the final wait" {
+    provide { Simulated } {
+        let d = ServiceDaemon.new()?
+        defer ServiceDaemon.shutdown(move d)
+        let s = sample()?
+        d.register(s)?
+        for _ in 0..3 {
+            tick(mut d.state, Lab.now())?
+            Lab.advance(249)
+            d.register(s)?
+            tick(mut d.state, Lab.now())?
+            Lab.advance(1)
+        }
+        assert d.get_metrics().probes == 3 && d.get_metrics().announcements == 0
+        tick(mut d.state, Lab.now())?
+        assert d.get_metrics().announcements == 1
+    }
+}
+
+test "completed known-answer lists cannot absorb the next query's continuation" {
+    provide { Simulated } {
+        let d = ServiceDaemon.new()?
+        defer ServiceDaemon.shutdown(move d)
+        let s = Registration.new(service_type: "_http._tcp.local.", instance: "Box", hostname: "box.local.", port: 80, probe: false)?
+        d.register(s)?
+        tick(mut d.state, 0)?
+        let _ = Lab.take()
+        let peer = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("192.0.2.2")?, 5353)
+        let dst = group(false, 5353, 7).ip()
+        let q = Packet { truncated: true, questions: [Question { name: s.ty.clone() }] }
+        let tail = Packet { answers: [s.announcement()?.answers[0].clone()] }
+        for _ in 0..2 {
+            receive(mut d.state, Incoming { link: 0, peer: peer, destination: dst, data: q.encode()? }, 0)?
+            receive(mut d.state, Incoming { link: 0, peer: peer, destination: dst, data: tail.encode()? }, 0)?
+        }
+        Lab.advance(450)
+        tick(mut d.state, Lab.now())?
+        assert Lab.take().is_none()
+    }
+}
+
+test "a late hostname collision reports the replacement hostname" {
+    provide { Simulated } {
+        let d = ServiceDaemon.new()?
+        defer ServiceDaemon.shutdown(move d)
+        let s = fixture_registration("_http._tcp.local.", "Desk", "box.local.", "192.0.2.1", 80)?
+        d.register(s)?
+        let remote = fixture_registration(s.ty, "Remote", s.hostname, "192.0.2.9", 80)?
+        conflict(mut d.state, 0, remote.announcement()?, 0, false)?
+        let other = fixture_registration(s.ty, "Other", "box-2.local.", "192.0.2.1", 81)?
+        d.monitor()
+        d.register(other)?
+        assert d.state.links[0].services[1].info.hostname == "box-3.local."
+        assert d.state.events.contains(.Monitor(.NameChange("box-2.local.", "box-3.local.", 7)))
+    }
+}
+
+test "a lost final fragment cannot divert the next known-answer list" {
+    provide { Simulated } {
+        let d = ServiceDaemon.new()?
+        defer ServiceDaemon.shutdown(move d)
+        let peer = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("192.0.2.2")?, 5353)
+        let dst = group(false, 5353, 7).ip()
+        for ty in ["_ssh._tcp.local.", "_http._tcp.local."] {
+            let q = Packet { truncated: true, questions: [Question { name: ty.clone() }] }
+            receive(mut d.state, Incoming { link: 0, peer: peer, destination: dst, data: q.encode()? }, 0)?
+        }
+        let tail = Packet { answers: [sample()?.announcement()?.answers[0].clone()] }
+        receive(mut d.state, Incoming { link: 0, peer: peer, destination: dst, data: tail.encode()? }, 0)?
+        assert d.state.links[0].pending[0].packet.answers.is_empty()
+        assert d.state.links[0].pending[1].packet.answers == tail.answers
+    }
+}
